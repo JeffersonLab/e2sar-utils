@@ -15,6 +15,7 @@ struct CommandLineArgs {
     std::vector<std::string> file_paths;
     std::string  dir_path;            // directory to scan for *.root files (alt to file_paths)
     uint32_t     parallel_streams{4}; // max concurrent file streams; 4 is the CLI default
+    uint32_t     repeat{1};           // send each file this many times concurrently (--repeat)
     // E2SAR sending options
     bool send_data = false;
     std::string ejfat_uri;
@@ -34,6 +35,7 @@ struct CommandLineArgs {
     float rateGbps;
     bool validate;
     uint32_t num_send_sockets = 4;
+    bool use_sendmmsg = true;         // select E2SAR sendmmsg optimization (--no-sendmmsg disables)
     // Event schema selection (exactly one required for sender/read-only mode)
     bool use_toy   = false;
     bool use_gluex = false;

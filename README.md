@@ -46,8 +46,8 @@ meson install -C build/
 ## e2sar_root usage
 
 ```
-Sender (files): e2sar-root --toy|--gluex --tree <name> --send --uri <uri> [--parallel N] [OPTIONS] <file1.root> ...
-Sender (dir):   e2sar-root --toy|--gluex --tree <name> --send --uri <uri> --dir <dir> [--parallel N] [OPTIONS]
+Sender (files): e2sar-root --toy|--gluex --tree <name> --send --uri <uri> [--parallel N | --repeat N] [OPTIONS] <file1.root> ...
+Sender (dir):   e2sar-root --toy|--gluex --tree <name> --send --uri <uri> --dir <dir> [--parallel N | --repeat N] [OPTIONS]
 Receiver:       e2sar-root --recv --uri <uri> [--recv-ip <ip>] [OPTIONS]
 Read-only:      e2sar-root --toy|--gluex --tree <name> [--dir <dir>] [<file.root> ...]
 ```
@@ -63,11 +63,13 @@ Read-only:      e2sar-root --toy|--gluex --tree <name> [--dir <dir>] [<file.root
 | `-r, --recv` | false | Enable E2SAR network receiving |
 | `-u, --uri <uri>` | — | EJFAT URI |
 | `--dir <path>` | — | Directory of `*.root` files (alternative to positional files) |
-| `--parallel N` | 4 | Max concurrent file streams when sending |
+| `--parallel N` | 4 | Max concurrent file streams when sending one copy of the data (mutually exclusive with `--repeat`) |
+| `--repeat N` | — | Send N copies of the data: every file is sent N times concurrently through one Segmenter, so event numbers stay unique under a single data ID. `--repeat 1` sends one copy, one file at a time (a baseline for scaling). Requires `--send`; mutually exclusive with `--parallel` |
 | `--bufsize-mb N` | 10 | Batch size in MB |
 | `--mtu N` | 1500 | MTU in bytes (max: 9000) |
 | `--rate R` | 1.0 | Send rate in Gbps (negative = no limit) |
-| `--numsocks N` | 4 | Number of Segmenter send sockets/threads |
+| `--numsocks N` | max(4, N) | Number of Segmenter send sockets/threads, where N is the `--repeat` or `--parallel` value (max 128) |
+| `--no-sendmmsg` | false | Disable the `sendmmsg` send optimization (selected by default; falls back with a warning if E2SAR was built without it) |
 | `--dataid N` | 0 | Data ID passed to E2SAR Segmenter |
 | `--recv-ip <ip>` | — | IP address for receiver |
 | `--eventsrcid N` | 1 | Event source ID passed to E2SAR Segmenter |
@@ -99,6 +101,12 @@ Read-only:      e2sar-root --toy|--gluex --tree <name> [--dir <dir>] [<file.root
 ./build/bin/e2sar-root --toy -t dalitz_root_tree --send \
   -u "ejfat://token@host:port/lb/1?data=ip:port" \
   --dir data/ --parallel 8 --mtu 9000
+
+# Send 3 concurrent copies of a GlueX dataset under one data ID
+# (each file is read 3 times in parallel; numsocks defaults to max(4, 3) = 4)
+./build/bin/e2sar-root --gluex -t myTree --send \
+  -u "ejfat://token@host:port/lb/1?data=ip:port" \
+  --dir data/ --repeat 3 --mtu 9000
 
 # Send GlueX data with jumbo frames, rate-limited
 ./build/bin/e2sar-root --gluex -t myTree --send \

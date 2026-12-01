@@ -51,7 +51,9 @@ endif
 # E2SAR dependency - EJFAT Event Segmentation And Reassembly
 # The e2sar.pc now has Boost linker flags in Libs.private and grpc++/protobuf in Requires
 # We still need to declare Boost modules explicitly for header paths (Boost has no .pc files)
-e2sar_dep = dependency('e2sar', method: 'pkg-config', required: true)
+# Pinned to 0.4.0rc1+: e2sar-root relies on the 0.4 API (no ReassemblerFlags::withLBHeader).
+# Note meson orders a release below its rc (0.4.0 < 0.4.0rc1); bump this when 0.4.0 is out.
+e2sar_dep = dependency('e2sar', method: 'pkg-config', version: '>=0.4.0rc1', required: true)
 
 # Collect all dependencies
 # Note: Boost modules declared for headers (no .pc files), linker flags come from e2sar.pc

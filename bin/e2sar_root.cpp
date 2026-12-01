@@ -21,6 +21,7 @@
 #include <signal.h>
 #include <future>
 #include <filesystem>
+#include <algorithm>
 
 namespace po = boost::program_options;
 
@@ -144,11 +145,17 @@ bool parentReaderLoop(int pipe_read_fd, e2sar::Segmenter* seg, size_t file_idx) 
             return false;
         }
 
-        size_t cur_id = global_buffer_id.fetch_add(1);
+        // Event number 0 = let the Segmenter assign the next one. Passing an explicit
+        // number is not safe from several reader threads: addToSendQueue() stores it with
+        // userEventNum.exchange(n) and then takes userEventNum++ in a separate step, so
+        // concurrent callers can end up with the same number. The reassembler keys
+        // batches on (eventNum, dataId), so a duplicate merges or overwrites a batch.
+        // The Segmenter's own counter starts at 0 and is a single atomic increment.
+        global_buffer_id.fetch_add(1);  // batch count for the final statistics
         bool sent = false;
         int retries = 0;
         while (!sent && retries < PIPE_MAX_RETRIES) {
-            auto res = seg->addToSendQueue(buf, nbytes, cur_id, 0, 0,
+            auto res = seg->addToSendQueue(buf, nbytes, 0, 0, 0,
                                            &freeRawBuffer, buf);
             if (!res.has_error()) {
                 sent = true;
@@ -175,6 +182,34 @@ bool parentReaderLoop(int pipe_read_fd, e2sar::Segmenter* seg, size_t file_idx) 
     }
     close(pipe_read_fd);
     return true;
+}
+
+// Select E2SAR send-side optimizations. sendmmsg (one syscall per event instead of
+// one per frame) is the default; if this E2SAR build lacks it, warn and fall back to
+// plain sendmsg rather than failing. Must be called before the Segmenter is created.
+void selectSendOptimizations(bool use_sendmmsg) {
+    if (!use_sendmmsg) {
+        std::cout << "sendmmsg disabled (--no-sendmmsg); using default send path" << std::endl;
+        return;
+    }
+    std::vector<e2sar::Optimizations::Code> opts{e2sar::Optimizations::Code::sendmmsg};
+    auto res = e2sar::Optimizations::select(opts);
+    if (res.has_error()) {
+        std::cerr << "Warning: unable to select sendmmsg optimization ("
+                  << res.error().message()
+                  << "); continuing without send optimizations" << std::endl;
+    }
+}
+
+static std::string selectedOptimizationsString() {
+    auto opts = e2sar::Optimizations::selectedAsStrings();
+    if (opts.empty()) return "none";
+    std::string out;
+    for (size_t i = 0; i < opts.size(); ++i) {
+        if (i) out += ",";
+        out += opts[i];
+    }
+    return out;
 }
 
 // Initialize and start E2SAR Segmenter
@@ -242,6 +277,7 @@ std::unique_ptr<e2sar::Segmenter> initializeSegmenter(
     std::cout << "  Max payload: " << segmenter->getMaxPldLen() << " bytes" << std::endl;
     std::cout << "  Send rate: " << sflags.rateGbps << " Gbps" << std::endl;
     std::cout << "  Send sockets: " << sflags.numSendSockets << std::endl;
+    std::cout << "  Optimizations: " << selectedOptimizationsString() << std::endl;
 
     return segmenter;
 }
@@ -270,7 +306,6 @@ std::unique_ptr<e2sar::Reassembler> initializeReassembler(
 
     e2sar::Reassembler::ReassemblerFlags rflags;
     rflags.useCP = withCP;
-    rflags.withLBHeader = !withCP;
     rflags.eventTimeout_ms = event_timeout_ms;
     rflags.validateCert = validateCert;
 
@@ -441,6 +476,9 @@ bool receiveEvents(e2sar::Reassembler& reassembler, const std::string& output_pa
     return stats.write_errors == 0 && stats.data_id_mismatches == 0;
 }
 
+// E2SAR Segmenter refuses more than 128 send sockets (e2sarDPSegmenter.hpp).
+static constexpr uint32_t MAX_SEND_SOCKETS = 128;
+
 CommandLineArgs parseArgs(int argc, char* argv[]) {
     CommandLineArgs args;
 
@@ -486,13 +524,21 @@ CommandLineArgs parseArgs(int argc, char* argv[]) {
         ("rate", po::value<float>(&args.rateGbps)->default_value(1.0),
          "send rate in Gbps (defaults to 1.0, negative value means no limit)")
         ("numsocks", po::value<uint32_t>(&args.num_send_sockets)->default_value(4),
-         "number of send sockets/threads in the Segmenter (default: 4)")
+         "number of send sockets/threads in the Segmenter (default: max(4, N) where N "
+         "is the --repeat or --parallel value; max 128)")
+        ("no-sendmmsg", po::bool_switch()->default_value(false),
+         "don't use the sendmmsg send optimization (used by default when available)")
         ("novalidate,v", po::bool_switch()->default_value(false),
          "don't validate server SSL certificate")
         ("dir", po::value<std::string>(&args.dir_path),
          "Directory of *.root files to process (mutually exclusive with positional files)")
         ("parallel", po::value<uint32_t>(&args.parallel_streams)->default_value(4),
-         "Max concurrent file streams when sending (default: 4)")
+         "Max concurrent file streams when sending one copy of the data (default: 4; "
+         "mutually exclusive with --repeat)")
+        ("repeat", po::value<uint32_t>(&args.repeat)->default_value(1),
+         "Send N copies of the data: each file is sent N times concurrently through the "
+         "same Segmenter, so event numbers stay unique under one data ID (default: 1; "
+         "requires --send; mutually exclusive with --parallel)")
         ("send-ip", po::value<std::string>(&args.send_ip),
          "IP address for sender to register (optional; auto-detected if omitted)");
 
@@ -509,8 +555,8 @@ CommandLineArgs parseArgs(int argc, char* argv[]) {
 
         if (vm.count("help")) {
             std::cout << "Usage:\n"
-                      << "  Sender (files): " << argv[0] << " --toy|--gluex --tree <tree_name> --send --uri <ejfat_uri> [--parallel N] [OPTIONS] <file1.root> ...\n"
-                      << "  Sender (dir):   " << argv[0] << " --toy|--gluex --tree <tree_name> --send --uri <ejfat_uri> --dir <dir> --parallel N [OPTIONS]\n"
+                      << "  Sender (files): " << argv[0] << " --toy|--gluex --tree <tree_name> --send --uri <ejfat_uri> [--parallel N | --repeat N] [OPTIONS] <file1.root> ...\n"
+                      << "  Sender (dir):   " << argv[0] << " --toy|--gluex --tree <tree_name> --send --uri <ejfat_uri> --dir <dir> [--parallel N | --repeat N] [OPTIONS]\n"
                       << "  Receiver:       " << argv[0] << " --recv --uri <ejfat_uri> [--recv-ip <ip>] [OPTIONS]\n\n"
                       << desc << "\n"
                       << "Examples:\n"
@@ -518,6 +564,7 @@ CommandLineArgs parseArgs(int argc, char* argv[]) {
                       << "  Read only (dir):   " << argv[0] << " --toy  --tree dalitz_root_tree --dir data/\n"
                       << "  Send (toy):        " << argv[0] << " --toy  -t dalitz_root_tree --send -u ejfat://... --bufsize-mb 5 file.root\n"
                       << "  Send (dir):        " << argv[0] << " --toy  -t dalitz_root_tree --send -u ejfat://... --dir data/ --parallel 8\n"
+                      << "  Send 3 copies:     " << argv[0] << " --gluex -t myTree          --send -u ejfat://... --dir data/ --repeat 3\n"
                       << "  Send (gluex):      " << argv[0] << " --gluex -t myTree          --send -u ejfat://... --bufsize-mb 5 file.root\n"
                       << "  Send (jumbo):      " << argv[0] << " --toy  -t dalitz_root_tree --send -u ejfat://... --mtu 9000 file.root\n"
                       << "  Receive:           " << argv[0] << " --recv -u ejfat://... --recv-ip 127.0.0.1 -o output_{:06d}.dat\n";
@@ -535,6 +582,20 @@ CommandLineArgs parseArgs(int argc, char* argv[]) {
         if (args.parallel_streams == 0)
             throw std::runtime_error("--parallel must be greater than 0");
 
+        if (args.repeat == 0)
+            throw std::runtime_error("--repeat must be greater than 0");
+
+        // --repeat applies only to sending. --parallel's binary default is 4, so the
+        // conflict check looks at whether it was given explicitly.
+        const bool repeat_given   = !vm["repeat"].defaulted();
+        const bool parallel_given = !vm["parallel"].defaulted();
+        if (repeat_given && args.recv_data)
+            throw std::runtime_error("--repeat is not valid with --recv");
+        if (repeat_given && !args.send_data)
+            throw std::runtime_error("--repeat requires --send");
+        if (repeat_given && parallel_given)
+            throw std::runtime_error("--repeat and --parallel are mutually exclusive");
+
         if (!args.dir_path.empty()) {
             namespace fs = std::filesystem;
             for (const auto& entry : fs::directory_iterator(args.dir_path))
@@ -545,6 +606,37 @@ CommandLineArgs parseArgs(int argc, char* argv[]) {
                 throw std::runtime_error("No .root files found in: " + args.dir_path);
             std::cout << "Found " << args.file_paths.size()
                       << " .root file(s) in " << args.dir_path << std::endl;
+        }
+
+        // --repeat N: expand to f0 x N, f1 x N, ... and run N streams at a time, so
+        // each round sends N concurrent copies of the same file (page-cache friendly,
+        // near-equal stream durations). The existing rounds loop needs no changes.
+        // An explicit --repeat 1 means one copy, one file at a time (not the
+        // --parallel default of 4), so it is a true baseline for --repeat scaling.
+        if (repeat_given) {
+            std::vector<std::string> expanded;
+            expanded.reserve(args.file_paths.size() * args.repeat);
+            for (const auto& f : args.file_paths)
+                for (uint32_t r = 0; r < args.repeat; ++r)
+                    expanded.push_back(f);
+            args.file_paths.swap(expanded);
+            args.parallel_streams = args.repeat;
+        }
+
+        // Send thread pool size: unless --numsocks is explicit, scale it with the number
+        // of concurrent streams (floor of 4 keeps the old default for small N).
+        if (vm["numsocks"].defaulted())
+            args.num_send_sockets = std::max<uint32_t>(4,
+                repeat_given ? args.repeat : args.parallel_streams);
+        if (args.num_send_sockets == 0)
+            throw std::runtime_error("--numsocks must be greater than 0");
+        if (args.num_send_sockets > MAX_SEND_SOCKETS) {
+            if (!vm["numsocks"].defaulted())
+                throw std::runtime_error("--numsocks must not exceed "
+                                         + std::to_string(MAX_SEND_SOCKETS));
+            std::cerr << "Warning: clamping send sockets from " << args.num_send_sockets
+                      << " to the E2SAR limit of " << MAX_SEND_SOCKETS << std::endl;
+            args.num_send_sockets = MAX_SEND_SOCKETS;
         }
 
         if (!args.recv_data) {
@@ -590,6 +682,7 @@ CommandLineArgs parseArgs(int argc, char* argv[]) {
     }
 
     args.withCP   = vm["withcp"].as<bool>();
+    args.use_sendmmsg = !vm["no-sendmmsg"].as<bool>();
     args.validate = !vm["novalidate"].as<bool>();
 
     return args;
@@ -640,6 +733,8 @@ int main(int argc, char* argv[]) {
             const size_t N = std::min((size_t)args.parallel_streams, total_files);
             std::cout << "\nProcessing " << total_files << " file(s), "
                       << N << " at a time..." << std::endl;
+
+            selectSendOptimizations(args.use_sendmmsg);
 
             // Create the single shared Segmenter up front.
             // Child processes only read ROOT data and write to pipes — they never
@@ -748,8 +843,13 @@ int main(int argc, char* argv[]) {
             std::cout << "Estimated effective throughput (Gbps): "
                       << (static_cast<double>(send_stats.msgCnt) * segmenter->getMaxPldLen() * 8.0)
                          / (elapsed_usec_.count() * 1000.0) << std::endl;
-            if (send_stats.errCnt > 0)
-                std::cerr << "WARNING: Errors occurred during sending" << std::endl;
+            if (send_stats.errCnt > 0) {
+                std::cerr << "WARNING: Errors occurred during sending (last errno "
+                          << send_stats.lastErrno << ": " << strerror(send_stats.lastErrno)
+                          << "; last E2SAR error: "
+                          << make_error_code(send_stats.lastE2SARError).message() << ")"
+                          << std::endl;
+            }
 
         } else {
             // Read-only: process files sequentially (no network, no parallelism needed)
