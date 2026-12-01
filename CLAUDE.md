@@ -141,6 +141,17 @@ When sending, files are processed in sequential rounds of up to `--parallel` fil
 
 **`--dir` option:** scans the given directory non-recursively for `*.root` files (sorted), populating the file list. Mutually exclusive with positional file arguments.
 
+#### Multi-copy sending (`--repeat N`)
+
+`--repeat N` sends N copies of the data under a single data ID. After the file list is built, `parseArgs()` expands it to `f0×N, f1×N, …` and sets `parallel_streams = N`, so each round of the loop above reads the same file N times concurrently. All copies share one Segmenter, whose own atomic counter assigns event numbers, so `(eventNum, dataId)` stays unique at the reassembler. Separate `e2sar-root` processes would each start event numbers at 0 and collide. `--repeat` requires `--send` and is mutually exclusive with an explicitly given `--parallel`. An explicit `--repeat 1` also sets concurrency to 1 (one file at a time), so it is a true one-copy baseline rather than the `--parallel` default of 4.
+
+**Event numbers:** reader threads call `addToSendQueue(buf, n, 0, ...)` and let the Segmenter assign event numbers. Do not pass explicit numbers from several threads: E2SAR sets them with `userEventNum.exchange(n)` and then `userEventNum++` as two separate steps, so concurrent callers can get duplicate numbers. Those batches then merge or overwrite at the reassembler. `global_buffer_id` now only counts batches for the final statistics.
+
+#### Send-side defaults
+
+- **sendmmsg:** `selectSendOptimizations()` selects `Optimizations::Code::sendmmsg` before the Segmenter is created; if E2SAR lacks it, it warns and continues without optimizations. `--no-sendmmsg` disables it. The Segmenter banner prints `Optimizations: ...`.
+- **numsocks:** when `--numsocks` is not given, it defaults to `max(4, N)` where N is the `--repeat` value (if given) or the `--parallel` value; clamped to E2SAR's limit of 128 (an explicit value >128 is an error). numsocks = size of the Segmenter send thread pool.
+
 ### Wire Serialization Format
 
 Each event is a flat array of doubles in (E, px, py, pz) order per particle:
@@ -152,13 +163,13 @@ GluexEventData:  [pip4v][pim4v][g14v][g24v][imass_kfit][imassGG][prob] = 19 doub
 ### Command-Line Interface
 
 ```
-Sender (files): e2sar-root --toy|--gluex --tree <name> --send --uri <ejfat_uri> [--parallel N] [OPTIONS] <file1.root> ...
-Sender (dir):   e2sar-root --toy|--gluex --tree <name> --send --uri <ejfat_uri> --dir <dir> [--parallel N] [OPTIONS]
+Sender (files): e2sar-root --toy|--gluex --tree <name> --send --uri <ejfat_uri> [--parallel N | --repeat N] [OPTIONS] <file1.root> ...
+Sender (dir):   e2sar-root --toy|--gluex --tree <name> --send --uri <ejfat_uri> --dir <dir> [--parallel N | --repeat N] [OPTIONS]
 Receiver:       e2sar-root --recv --uri <ejfat_uri> --recv-ip <ip> [OPTIONS]
 Read-only:      e2sar-root --toy|--gluex --tree <name> [--dir <dir>] [<file.root> ...]
 ```
 
-Key options: `--bufsize-mb` (batch size, default 10), `--mtu` (default 1500, max 9000), `--rate` (Gbps), `--withcp` (control plane), `--dir` (directory of ROOT files), `--parallel` (max concurrent streams, default 4).
+Key options: `--bufsize-mb` (batch size, default 10), `--mtu` (default 1500, max 9000), `--rate` (Gbps), `--withcp` (control plane), `--dir` (directory of ROOT files), `--parallel` (max concurrent streams, default 4), `--repeat` (N concurrent copies of every file; excl. with `--parallel`), `--numsocks` (send threads, default max(4, N)), `--no-sendmmsg` (disable the default sendmmsg optimization).
 
 ## Testing
 
@@ -184,6 +195,9 @@ Key options: `--bufsize-mb` (batch size, default 10), `--mtu` (default 1500, max
 # With custom options (rate-limit to 0.5 Gbps avoids UDP loss on loopback)
 ./tests/test_loopback.sh --toy --timeout 120 --bufsize 2 --files 3 --rate 0.5
 
+# Multi-copy: 3 concurrent copies of the GlueX file under one data ID
+./tests/test_loopback.sh --gluex --repeat 3 --rate 0.5
+
 # Directory mode: 7 real files, 3 at a time
 ./tests/test_loopback.sh --toy --dir-mode --files 7 --parallel 3 --rate 0.5 --timeout 300 --bufsize 2
 ```
@@ -197,11 +211,17 @@ Key options: `--bufsize-mb` (batch size, default 10), `--mtu` (default 1500, max
 | `--bufsize N` | 1 | Batch size in MB |
 | `--mtu N` | 9000 | MTU size (jumbo frames) |
 | `--files N` | 2 | Number of file streams (repeated same file, or symlinks in dir mode) |
-| `--parallel N` | 4 | Max concurrent file streams passed to `--parallel` |
+| `--parallel N` | not passed | Pass `--parallel N` to the sender (sender default 4) |
+| `--repeat N` | not passed | Pass `--repeat N` to the sender; checks N streams per file with equal batch counts and an N× total. Excl. with `--parallel` |
 | `--dir-mode` | false | Use `--dir` + symlinks instead of positional file list |
 | `--rate R` | -1.0 | Send rate in Gbps (-1 = no limit; use 0.5 to avoid loopback UDP loss) |
-| `--numsocks N` | 4 | Number of Segmenter send sockets |
+| `--numsocks N` | not passed | Pass `--numsocks N` to the sender (sender default max(4, N)) |
+| `--no-sendmmsg` | false | Pass `--no-sendmmsg` to the sender (A/B comparison) |
 | `--dataid N` | 0 | Data ID passed to Segmenter |
+
+The loopback URI uses `data=127.0.0.1:19522`. Since E2SAR 0.4, a data address without a port means the whole 16384–32767 range, and the Segmenter would send to ports the receiver doesn't listen on.
+
+Multi-stream runs with file saving can still lose a few batches. macOS counts these as UDP "dropped due to full socket buffers" (`netstat -s -p udp`), and `main` behaves the same way.
 
 ## Adding New Event Types
 

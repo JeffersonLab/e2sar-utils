@@ -16,12 +16,15 @@
 #   --timeout N        Receiver timeout in seconds (default: 30)
 #   --bufsize N        Batch size in MB (default: 1)
 #   --mtu N            MTU size (default: 9000)
-#   --files N          Number of parallel file streams (default: 2; same file repeated N times)
-#   --parallel N       Max concurrent file streams passed to --parallel (default: 4)
-#   --dir-mode         Use --dir + --parallel instead of positional file list
+#   --files N          Number of file entries (default: 2; same file repeated N times)
+#   --parallel N       Pass --parallel N to the sender (default: not passed -> sender default 4)
+#   --repeat N         Pass --repeat N to the sender: N concurrent copies of every file
+#                      (mutually exclusive with --parallel; expects N x batches of one copy)
+#   --dir-mode         Use --dir instead of positional file list
 #   --dataid N         Data ID passed to E2SAR Segmenter (default: 0)
 #   --rate R           Send rate in Gbps passed to Segmenter (default: -1.0 = no limit)
-#   --numsocks N       Number of Segmenter send sockets (default: 4)
+#   --numsocks N       Pass --numsocks N to the sender (default: not passed -> max(4, N))
+#   --no-sendmmsg      Pass --no-sendmmsg to the sender (A/B against the sendmmsg default)
 #   --nosave           Pass --nosave to receiver; verify by log instead of file count
 #   --help             Show this help message
 #
@@ -33,12 +36,14 @@ TIMEOUT=30
 BUFSIZE_MB=1
 MTU=9000
 NUM_FILES=2
-PARALLEL=4
+PARALLEL=""     # empty = don't pass --parallel (sender default applies)
+REPEAT=""       # empty = don't pass --repeat
 DIR_MODE=false
 LINK_DIR=""
 DATAID=0
 RATE=-1.0
-NUM_SOCKS=4
+NUM_SOCKS=""    # empty = don't pass --numsocks (sender picks max(4, N))
+NO_SENDMMSG=false
 NOSAVE=false
 SCHEMA=toy   # toy | gluex
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -49,8 +54,10 @@ OUTPUT_DIR=$(mktemp -d)
 RECV_LOG="$OUTPUT_DIR/receiver.log"
 SEND_LOG="$OUTPUT_DIR/sender.log"
 
-# EJFAT URI for loopback testing (no control plane)
-EJFAT_URI='ejfat://token@127.0.0.1:18347/lb/0?sync=127.0.0.1&data=127.0.0.1'
+# EJFAT URI for loopback testing (no control plane). The data port must be explicit:
+# since E2SAR 0.4 a data address without a port means the whole 16384-32767 range, and
+# the Segmenter would spread its send sockets over ports the receiver isn't bound to.
+EJFAT_URI='ejfat://token@127.0.0.1:18347/lb/0?sync=127.0.0.1&data=127.0.0.1:19522'
 
 # Colors for output
 RED='\033[0;31m'
@@ -59,7 +66,7 @@ YELLOW='\033[1;33m'
 NC='\033[0m' # No Color
 
 usage() {
-    head -24 "$0" | tail -21
+    head -29 "$0" | tail -26
     exit 0
 }
 
@@ -149,6 +156,14 @@ while [[ $# -gt 0 ]]; do
             PARALLEL="$2"
             shift 2
             ;;
+        --repeat)
+            REPEAT="$2"
+            shift 2
+            ;;
+        --no-sendmmsg)
+            NO_SENDMMSG=true
+            shift
+            ;;
         --dir-mode)
             DIR_MODE=true
             shift
@@ -162,6 +177,11 @@ while [[ $# -gt 0 ]]; do
             ;;
     esac
 done
+
+if [[ -n "$REPEAT" && -n "$PARALLEL" ]]; then
+    log_error "--repeat and --parallel are mutually exclusive"
+    exit 1
+fi
 
 # Resolve schema-specific defaults
 if [[ "$SCHEMA" == "gluex" ]]; then
@@ -199,12 +219,14 @@ echo "  Executable:  $EXECUTABLE"
 echo "  Test data:   $TEST_DATA"
 echo "  Tree:        $TREE_NAME"
 echo "  Files:       $NUM_FILES"
-echo "  Parallel:    $PARALLEL"
+echo "  Parallel:    ${PARALLEL:-(sender default)}"
+echo "  Repeat:      ${REPEAT:-(not set)}"
 echo "  Dir mode:    $DIR_MODE"
 echo "  Batch size:  $BUFSIZE_MB MB"
 echo "  MTU:         $MTU"
 echo "  Rate:        $RATE Gbps"
-echo "  Num sockets: $NUM_SOCKS"
+echo "  Num sockets: ${NUM_SOCKS:-(sender default)}"
+echo "  No sendmmsg: $NO_SENDMMSG"
 echo "  Data ID:     $DATAID"
 echo "  No-save:     $NOSAVE"
 echo "  Timeout:     $TIMEOUT seconds"
@@ -240,7 +262,11 @@ if ! kill -0 "$RECV_PID" 2>/dev/null; then
 fi
 
 # Start sender
-log_info "Starting sender with $NUM_FILES file(s), $PARALLEL at a time..."
+if [[ -n "$REPEAT" ]]; then
+    log_info "Starting sender with $NUM_FILES file(s), $REPEAT copies each..."
+else
+    log_info "Starting sender with $NUM_FILES file(s), ${PARALLEL:-default} at a time..."
+fi
 cd "$PROJECT_ROOT"
 
 if [[ "$DIR_MODE" == "true" ]]; then
@@ -255,6 +281,15 @@ else
     SEND_FILE_ARGS="$FILE_ARGS"
 fi
 
+# Pass concurrency/socket options only when explicitly requested, so the sender's
+# own defaults (numsocks = max(4, N)) are exercised otherwise.
+EXTRA_SEND_ARGS=()
+[[ -n "$PARALLEL" ]]  && EXTRA_SEND_ARGS+=(--parallel "$PARALLEL")
+[[ -n "$REPEAT" ]]    && EXTRA_SEND_ARGS+=(--repeat "$REPEAT")
+[[ -n "$NUM_SOCKS" ]] && EXTRA_SEND_ARGS+=(--numsocks "$NUM_SOCKS")
+[[ "$NO_SENDMMSG" == "true" ]] && EXTRA_SEND_ARGS+=(--no-sendmmsg)
+
+SEND_EXIT=0
 "$EXECUTABLE" "--$SCHEMA" -s \
     -u "$EJFAT_URI" \
     --tree "$TREE_NAME" \
@@ -262,12 +297,9 @@ fi
     --mtu "$MTU" \
     --dataid "$DATAID" \
     --rate "$RATE" \
-    --numsocks "$NUM_SOCKS" \
-    --parallel "$PARALLEL" \
+    "${EXTRA_SEND_ARGS[@]}" \
     $SEND_FILE_ARGS \
-    > "$SEND_LOG" 2>&1
-
-SEND_EXIT=$?
+    > "$SEND_LOG" 2>&1 || SEND_EXIT=$?
 
 if [[ $SEND_EXIT -ne 0 ]]; then
     log_error "Sender failed with exit code: $SEND_EXIT"
@@ -282,8 +314,37 @@ log_info "Sender completed successfully"
 BUFFERS_SENT=$(grep "Total batches submitted:" "$SEND_LOG" | awk '{print $NF}')
 SEND_ERRORS=$(grep "Send errors:" "$SEND_LOG" | awk '{print $NF}')
 THROUGHPUT=$(grep "Estimated effective throughput" "$SEND_LOG" | awk '{print $NF}')
+SEND_SOCKS=$(awk '/^  Send sockets:/{print $NF}' "$SEND_LOG" | tail -1)
+SEND_OPTS=$(awk '/^  Optimizations:/{print $NF}' "$SEND_LOG" | tail -1)
+# Each child stream prints "[File i]   EJFAT Events: N | ..." progress lines; the last
+# one per stream index is its final batch count. With --repeat every copy of a file
+# must produce the same count, and the grand total must be N x one copy.
+STREAM_BATCHES=$(awk '/^\[File [0-9]+\] +EJFAT Events:/ { last[$2] = $5 } END { for (k in last) print last[k] }' "$SEND_LOG")
 
 log_info "Sender stats: $BUFFERS_SENT batches sent, $SEND_ERRORS errors, ${THROUGHPUT} Gbps"
+log_info "Sender config: send sockets=${SEND_SOCKS:-?}, optimizations=${SEND_OPTS:-?}"
+
+REPEAT_CHECK_OK=true
+if [[ -n "$REPEAT" ]]; then
+    NUM_STREAMS=$(echo "$STREAM_BATCHES" | grep -c . || true)
+    EXPECTED_STREAMS=$((NUM_FILES * REPEAT))
+    UNIQUE_COUNTS=$(echo "$STREAM_BATCHES" | sort -u | grep -c . || true)
+    PER_COPY=$(echo "$STREAM_BATCHES" | head -1)
+    EXPECTED_TOTAL=$(( ${PER_COPY:-0} * EXPECTED_STREAMS ))
+    log_info "Repeat check: $NUM_STREAMS stream(s) (expected $EXPECTED_STREAMS), ${PER_COPY:-?} batches per copy, expected total $EXPECTED_TOTAL"
+    if [[ "$NUM_STREAMS" -ne "$EXPECTED_STREAMS" ]]; then
+        log_error "Expected $EXPECTED_STREAMS sender streams with --repeat $REPEAT, saw $NUM_STREAMS"
+        REPEAT_CHECK_OK=false
+    fi
+    if [[ "$UNIQUE_COUNTS" -ne 1 ]]; then
+        log_error "Copies produced different batch counts: $(echo $STREAM_BATCHES)"
+        REPEAT_CHECK_OK=false
+    fi
+    if [[ "$BUFFERS_SENT" -ne "$EXPECTED_TOTAL" ]]; then
+        log_error "Expected $EXPECTED_TOTAL batches submitted (${REPEAT} x copies), sender reports $BUFFERS_SENT"
+        REPEAT_CHECK_OK=false
+    fi
+fi
 
 # Wait for receiver to process remaining data (with timeout)
 log_info "Waiting up to $TIMEOUT seconds for receiver to finish processing..."
@@ -341,7 +402,10 @@ fi
 
 echo ""
 log_info "========== Test Results =========="
-echo "  Parallel files:   $NUM_FILES"
+echo "  Files:            $NUM_FILES"
+[[ -n "$REPEAT" ]] && echo "  Repeat:           $REPEAT"
+echo "  Send sockets:     ${SEND_SOCKS:-?}"
+echo "  Optimizations:    ${SEND_OPTS:-?}"
 echo "  Buffers sent:     $BUFFERS_SENT"
 echo "  Batches received: $RECEIVED_EVENTS"
 echo "  Send errors:      $SEND_ERRORS"
@@ -349,7 +413,8 @@ echo "  Throughput:       $THROUGHPUT Gbps"
 [[ -n "$RECV_RATE" ]] && echo "  Recv rate:        $RECV_RATE Mbps"
 
 # Verify results
-if [[ "$RECEIVED_EVENTS" -ge "$BUFFERS_SENT" ]] && [[ "$SEND_ERRORS" -eq "0" ]]; then
+if [[ "$RECEIVED_EVENTS" -ge "$BUFFERS_SENT" ]] && [[ "$SEND_ERRORS" -eq "0" ]] \
+   && [[ "$REPEAT_CHECK_OK" == "true" ]]; then
     echo ""
     log_info "${GREEN}TEST PASSED${NC} - All buffers received successfully"
     TEST_PASSED=true
@@ -362,6 +427,9 @@ else
     fi
     if [[ "$SEND_ERRORS" -ne "0" ]]; then
         log_error "  $SEND_ERRORS send errors occurred"
+    fi
+    if [[ "$REPEAT_CHECK_OK" != "true" ]]; then
+        log_error "  --repeat batch-count check failed (see above)"
     fi
 
     log_warn "Receiver log tail:"
