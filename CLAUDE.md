@@ -106,6 +106,7 @@ Subclasses:
 Abstract base `RootFileProcessor` (Template Method pattern):
 - `process(file_path, tree_name)` — owns the algorithm: file open, batch allocation, E2SAR send/retry loop, statistics. Not overridden.
 - Pure-virtual hooks implemented by subclasses: `bindBranches(TTree*)`, `appendEntry(vector<double>&)`, `printSample() const`, `eventSize() const`
+- `bindBranches()` first calls `SetBranchStatus("*", 0)` and then `bindBranch()` (enable + `SetBranchAddress`) for each branch it uses. Without this, `GetEntry()` decompresses every branch in the tree, which made reads about 2.5× slower with identical output (`specs/12-01-2026-root-read-optimization.md`). New schemas must do the same.
 
 Subclasses:
 - **`ToyFileProcessor`** — dalitz_root_tree schema, spherical-coord branches (mag/theta/phi), produces `DalitzEventData`
@@ -125,7 +126,7 @@ Subclasses:
 Events are processed in configurable batches to bound memory usage:
 - Read N MB of events → serialize to `std::vector<double>` → pass to E2SAR → repeat
 - Default batch size: 10 MB
-- Memory usage: ~20-30 MB regardless of file size
+- Sender memory is bounded by the in-flight limit (see "Back-pressure" below), regardless of file size
 
 #### Multi-file parallel sending (`--parallel`)
 
@@ -133,7 +134,7 @@ When sending, files are processed in sequential rounds of up to `--parallel` fil
 
 1. The Segmenter is created once up front (child processes only write to pipes, never call into gRPC, so forking after Segmenter creation is safe).
 2. Up to N child processes are forked — one per file in the round. Each child reads its ROOT file and writes serialized batches to a pipe.
-3. The parent spawns one reader thread per pipe; each thread calls `addToSendQueue` on the shared Segmenter.
+3. The parent spawns one reader thread per pipe; each thread takes an in-flight slot, reads the next batch off its pipe and calls `addToSendQueue` on the shared Segmenter (N times with `--repeat N`).
 4. When all reader threads finish, child processes are reaped, then the next round begins.
 5. After all rounds, `segmenter->stopThreads()` blocks until the send queue is fully drained before stats are printed and the process exits.
 
@@ -143,14 +144,26 @@ When sending, files are processed in sequential rounds of up to `--parallel` fil
 
 #### Multi-copy sending (`--repeat N`)
 
-`--repeat N` sends N copies of the data under a single data ID. After the file list is built, `parseArgs()` expands it to `f0×N, f1×N, …` and sets `parallel_streams = N`, so each round of the loop above reads the same file N times concurrently. All copies share one Segmenter, whose own atomic counter assigns event numbers, so `(eventNum, dataId)` stays unique at the reassembler. Separate `e2sar-root` processes would each start event numbers at 0 and collide. `--repeat` requires `--send` and is mutually exclusive with an explicitly given `--parallel`. An explicit `--repeat 1` also sets concurrency to 1 (one file at a time), so it is a true one-copy baseline rather than the `--parallel` default of 4.
+`--repeat N` sends N copies of the data under a single data ID. Each file is read once: `parentReaderLoop` queues the same buffer N times through a reference-counted `SharedBatch`, and the E2SAR callback of the last copy frees it. E2SAR only reads the payload, so sharing one buffer is safe. All copies share one Segmenter, whose own atomic counter assigns event numbers, so `(eventNum, dataId)` stays unique at the reassembler, and the copies of one batch get consecutive numbers. Each copy also gets its own LB tick and entropy, so the load balancer treats them as separate events. Separate `e2sar-root` processes would each start event numbers at 0 and collide. `--repeat` requires `--send` and can be combined with `--parallel P` (P files read at a time, each batch sent N times). Without `--parallel`, `--repeat` reads one file at a time, so `--repeat 1` is a one-copy baseline rather than the `--parallel` default of 4.
 
-**Event numbers:** reader threads call `addToSendQueue(buf, n, 0, ...)` and let the Segmenter assign event numbers. Do not pass explicit numbers from several threads: E2SAR sets them with `userEventNum.exchange(n)` and then `userEventNum++` as two separate steps, so concurrent callers can get duplicate numbers. Those batches then merge or overwrite at the reassembler. `global_buffer_id` now only counts batches for the final statistics.
+**Event numbers:** reader threads call `addToSendQueue(buf, n, 0, ...)` and let the Segmenter assign event numbers. Do not pass explicit numbers from several threads: E2SAR sets them with `userEventNum.exchange(n)` and then `userEventNum++` as two separate steps, so concurrent callers can get duplicate numbers. Those batches then merge or overwrite at the reassembler. (The unused in-process Segmenter path in `RootFileProcessor::process()` still passes explicit numbers via `global_buffer_id`; nothing calls it.)
+
+#### Back-pressure, send accounting and goodput
+
+- **Why:** without `--rate`, nothing in E2SAR pushes back. Its dispatcher moves events from the 2047-item `eventQueue` into a `boost::asio::thread_pool` whose queue has no size limit, so `addToSendQueue()` doesn't fail and readers could run whole files ahead of the network.
+- **In-flight limit (`--max-inflight K`, `InflightLimiter`):** caps the batch buffers queued to E2SAR and not yet freed. A reader thread calls `acquire()` after reading a batch's size header and before reading its payload. When no slot is free it blocks, its 64 KB pipe fills, the child blocks in `write()` and stops reading ROOT, and the round (and the next fork) waits. The last copy's callback calls `release()`.
+- **Default K:** `max(4, 2P, 2⌈numsocks/N⌉)`, capped so that K × N ≤ 2047 (the E2SAR queue size, set explicitly as `SEND_QUEUE_SIZE`). An explicit K over that cap is an error. Sender memory ≈ (K + 2P) × bufsize above the fixed library overhead.
+- **Counters (`SendCounters`):** `copies_queued` (→ "Total batches submitted"), and `copies_sent` and `bytes_sent`, updated in the E2SAR callback (→ "Total batches sent", "Total payload sent (MB)", "Goodput (Gbps)"). The callback runs after `_send()` even when frames failed, so errors come from `getSendStats().errCnt`.
+- **`SendReporter`:** prints `[Send] <t> s | batches sent … | … MB | goodput X Gbps (last Δt s), Y Gbps avg | in flight k/K | errors E` every `--report-interval` seconds (default 5, 0 = final line only), plus a final line after `stopThreads()`. If `in flight` stays at K, sending is the bottleneck; if it stays near 0, reading is.
+- **Child progress lines** count reading only: `[File i]   Batches read: … | Physics events read: … | MB read: …`.
+- `SendCounters` and `InflightLimiter` are declared before the Segmenter in `main()`, so they outlive it: the Segmenter's destructor drains the queue, and those callbacks use them.
+- The parent holds `cout_mutex` around `fork()`. Otherwise a child forked while the reporter thread is printing inherits a locked mutex and hangs. Any new parent thread that takes a lock the child also uses needs the same treatment.
 
 #### Send-side defaults
 
 - **sendmmsg:** `selectSendOptimizations()` selects `Optimizations::Code::sendmmsg` before the Segmenter is created; if E2SAR lacks it, it warns and continues without optimizations. `--no-sendmmsg` disables it. The Segmenter banner prints `Optimizations: ...`.
-- **numsocks:** when `--numsocks` is not given, it defaults to `max(4, N)` where N is the `--repeat` value (if given) or the `--parallel` value; clamped to E2SAR's limit of 128 (an explicit value >128 is an error). numsocks = size of the Segmenter send thread pool.
+- **numsocks:** when `--numsocks` is not given, it defaults to `max(4, P × N)` where P is the number of files read at a time and N the `--repeat` value (1 if not given); clamped to E2SAR's limit of 128 (an explicit value >128 is an error). numsocks = size of the Segmenter send thread pool.
+- **`--dry-run`:** prints the effective files-at-a-time, copies, in-flight limit and send sockets, then exits without reading or sending. Use it to check defaults.
 
 ### Wire Serialization Format
 
@@ -163,13 +176,13 @@ GluexEventData:  [pip4v][pim4v][g14v][g24v][imass_kfit][imassGG][prob] = 19 doub
 ### Command-Line Interface
 
 ```
-Sender (files): e2sar-root --toy|--gluex --tree <name> --send --uri <ejfat_uri> [--parallel N | --repeat N] [OPTIONS] <file1.root> ...
-Sender (dir):   e2sar-root --toy|--gluex --tree <name> --send --uri <ejfat_uri> --dir <dir> [--parallel N | --repeat N] [OPTIONS]
+Sender (files): e2sar-root --toy|--gluex --tree <name> --send --uri <ejfat_uri> [--parallel P] [--repeat N] [OPTIONS] <file1.root> ...
+Sender (dir):   e2sar-root --toy|--gluex --tree <name> --send --uri <ejfat_uri> --dir <dir> [--parallel P] [--repeat N] [OPTIONS]
 Receiver:       e2sar-root --recv --uri <ejfat_uri> --recv-ip <ip> [OPTIONS]
 Read-only:      e2sar-root --toy|--gluex --tree <name> [--dir <dir>] [<file.root> ...]
 ```
 
-Key options: `--bufsize-mb` (batch size, default 10), `--mtu` (default 1500, max 9000), `--rate` (Gbps), `--withcp` (control plane), `--dir` (directory of ROOT files), `--parallel` (max concurrent streams, default 4), `--repeat` (N concurrent copies of every file; excl. with `--parallel`), `--numsocks` (send threads, default max(4, N)), `--no-sendmmsg` (disable the default sendmmsg optimization).
+Key options: `--bufsize-mb` (batch size, default 10), `--mtu` (default 1500, max 9000), `--rate` (Gbps), `--withcp` (control plane), `--dir` (directory of ROOT files), `--parallel` (files read at a time, default 4, or 1 with `--repeat`), `--repeat` (send every batch N times, each file read once; combines with `--parallel`), `--numsocks` (send threads, default max(4, P × N)), `--max-inflight` (in-flight batch limit), `--report-interval` (goodput line period, default 5 s), `--dry-run` (print effective sender settings and exit), `--no-sendmmsg` (disable the default sendmmsg optimization).
 
 ## Testing
 
@@ -195,8 +208,12 @@ Key options: `--bufsize-mb` (batch size, default 10), `--mtu` (default 1500, max
 # With custom options (rate-limit to 0.5 Gbps avoids UDP loss on loopback)
 ./tests/test_loopback.sh --toy --timeout 120 --bufsize 2 --files 3 --rate 0.5
 
-# Multi-copy: 3 concurrent copies of the GlueX file under one data ID
+# Multi-copy: every batch of the GlueX file sent 3 times under one data ID
 ./tests/test_loopback.sh --gluex --repeat 3 --rate 0.5
+
+# Multi-copy with 2 files read at a time, and a tight in-flight limit
+./tests/test_loopback.sh --gluex --repeat 2 --parallel 2 --files 2 --rate 0.5
+./tests/test_loopback.sh --gluex --repeat 3 --max-inflight 2 --rate 0.5
 
 # Directory mode: 7 real files, 3 at a time
 ./tests/test_loopback.sh --toy --dir-mode --files 7 --parallel 3 --rate 0.5 --timeout 300 --bufsize 2
@@ -211,13 +228,17 @@ Key options: `--bufsize-mb` (batch size, default 10), `--mtu` (default 1500, max
 | `--bufsize N` | 1 | Batch size in MB |
 | `--mtu N` | 9000 | MTU size (jumbo frames) |
 | `--files N` | 2 | Number of file streams (repeated same file, or symlinks in dir mode) |
-| `--parallel N` | not passed | Pass `--parallel N` to the sender (sender default 4) |
-| `--repeat N` | not passed | Pass `--repeat N` to the sender; checks N streams per file with equal batch counts and an N× total. Excl. with `--parallel` |
+| `--parallel N` | not passed | Pass `--parallel N` to the sender (sender default 4, or 1 with `--repeat`) |
+| `--repeat N` | not passed | Pass `--repeat N` to the sender. Can be combined with `--parallel` |
 | `--dir-mode` | false | Use `--dir` + symlinks instead of positional file list |
 | `--rate R` | -1.0 | Send rate in Gbps (-1 = no limit; use 0.5 to avoid loopback UDP loss) |
-| `--numsocks N` | not passed | Pass `--numsocks N` to the sender (sender default max(4, N)) |
+| `--numsocks N` | not passed | Pass `--numsocks N` to the sender (sender default max(4, P × N)) |
+| `--max-inflight N` | not passed | Pass `--max-inflight N` to the sender |
+| `--report-interval S` | not passed | Pass `--report-interval S` to the sender |
 | `--no-sendmmsg` | false | Pass `--no-sendmmsg` to the sender (A/B comparison) |
 | `--dataid N` | 0 | Data ID passed to Segmenter |
+
+Every run checks the send accounting. There must be one `Batches read` stream per file, all with equal counts, and `Total batches submitted` = `Total batches sent` = N × batches read. The receiver's file count must reach that total. The final `Goodput (Gbps)` must be > 0, and the highest `in flight` value must not exceed the limit.
 
 The loopback URI uses `data=127.0.0.1:19522`. Since E2SAR 0.4, a data address without a port means the whole 16384–32767 range, and the Segmenter would send to ports the receiver doesn't listen on.
 
@@ -267,9 +288,15 @@ Dependencies: `requests>=2.28`, `globus-sdk>=3.0`, Python >= 3.9.
 ## Performance Characteristics
 
 ### Memory Usage
-- 10 MB batches (default): ~20-30 MB total
-- 1 MB batches: ~5-10 MB
-- Memory is independent of file size due to streaming architecture
+- Fixed overhead: the parent process sits at about 175 MB RSS before reading anything (ROOT, gRPC and E2SAR libraries, measured on macOS).
+- Sender batches: about (K + 2P) × `--bufsize-mb` on top of that, where K is the in-flight limit. Examples at 10 MB batches: `--parallel 4` → K = 8, about 160 MB; `--repeat 4` → K = 4, about 60 MB. Independent of file size and send rate.
+- Before the in-flight limit, the parent buffered whatever had not been sent yet: 627 MB peak vs 175 MB with the limit for 2 toy files at 1 MB batches and `--rate 0.2`.
+- Each child also holds ROOT's read buffers. For the toy files, every branch is a single basket covering the whole file (2.57M entries, one compressed basket per branch). So a toy reader peaks at about 865 MB RSS with branch selection, and about 1.6 GB before branch selection. The GlueX files have about 59k-entry baskets, and a reader peaks at about 320 MB.
+
+### Read Rates (Apple M2 Max, file in page cache, one reader)
+- GlueX: about 2.4 s per 1.82M-event file (about 1.0–1.16 Gbps of event data); 5.7 s before branch selection
+- Toy: about 1.9 s per 2.57M-event file (about 2.1 Gbps); 3.7 s before branch selection
+- ROOT implicit MT (`EnableImplicitMT`) is 5× slower for this access pattern; don't use it.
 
 ### Batch Size Calculations
 ```

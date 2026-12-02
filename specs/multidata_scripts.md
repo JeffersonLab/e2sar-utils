@@ -18,9 +18,9 @@ start-gluex-multidata-sender.sh \
   -f /path/to/data/3:3 \
   --at-once|--sequential \
   [--lbid 1|2]          # 1 = production (default), 2 = testing
-  [--parallel N]         # within-dataset concurrent streams, default 1
-  [--repeat N]           # send N concurrent copies of each dataset (excl. with --parallel)
-  [--numsocks N]         # Segmenter send threads per feed, default max(4, N)
+  [--parallel P]         # files read at a time within each dataset, default 1
+  [--repeat N]           # send every batch N times; each file read once (combines with --parallel)
+  [--numsocks N]         # Segmenter send threads per feed, default max(4, P x N)
   [--eventsize MB]       # batch size in MB, default 1
   [--mtu N]              # default 9000
   [--rate R]             # send rate in Gbps, default -1.0 (unlimited)
@@ -28,10 +28,10 @@ start-gluex-multidata-sender.sh \
 
 - `-f` may be repeated any number of times; each value is `<path>:<dataid>`.
 - `--at-once` and `--sequential` are mutually exclusive; exactly one is required.
-- `--repeat` and `--parallel` are mutually exclusive; exactly one of them is passed to
-  `e2sar-root` (`--parallel 1` when neither is given). `--numsocks` is passed only when given.
+- `--parallel` is always passed to `e2sar-root` (default 1), and `--repeat` is added when
+  given (the two combine from image `0.1.3a13`). `--numsocks` is passed only when given.
 - All other options have the same semantics as `start-gluex-sender.sh`.
-- With `--at-once`, host load is roughly (#feeds) × N file readers and (#feeds) × numsocks
+- With `--at-once`, host load is roughly (#feeds) × P file readers and (#feeds) × numsocks
   send threads.
 - To multiply load under a single data ID use `--repeat N`, not repeated `-f path:sameid`:
   separate feeds are separate `e2sar-root` processes whose event numbers all start at 0, so

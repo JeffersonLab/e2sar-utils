@@ -123,6 +123,9 @@ creating `(eventNum, dataId)` collisions at the reassemblers.
 ## Follow-ups (out of scope)
 - Multi-process scaling with one data ID would need per-process `--eventsrcid` and a
   non-overlapping event-number base (e.g. `--eventnum-base k<<48`).
+- **Superseded by `specs/12-01-2026-root-read-optimization.md`** (0.1.3a13). `--repeat N` now reads
+  each file once and sends every batch N times, can be combined with `--parallel`, and the sender
+  adds an in-flight limit and a periodic goodput line.
 
 ## Implementation results (2026-11-09)
 

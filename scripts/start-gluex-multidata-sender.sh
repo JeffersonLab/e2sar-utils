@@ -11,17 +11,17 @@
 #  --at-once           Run all feeds in parallel (mutually exclusive with --sequential)
 #  --sequential        Run feeds one at a time in order (mutually exclusive with --at-once)
 #  --lbid              Which load balancer URL to use (1 is default/production, 2 is testing)
-#  --parallel          Concurrent file streams within each dataset (default 1)
-#  --repeat            Send N concurrent copies of each dataset under its data ID
-#                      (mutually exclusive with --parallel)
-#  --numsocks          Segmenter send sockets/threads per feed (default: max(4, N) where
-#                      N is the --repeat or --parallel value)
+#  --parallel          Files read at a time within each dataset (default 1)
+#  --repeat            Send every batch N times under the feed's data ID; each file is
+#                      still read once (can be combined with --parallel)
+#  --numsocks          Segmenter send sockets/threads per feed (default: max(4, P x N)
+#                      where P is the --parallel value and N the --repeat value)
 #  --eventsize         Batch size in MB (default 1)
 #  --mtu               MTU in bytes (default 9000)
 #  --rate              Send rate in Gbps, -1.0 = unlimited (default)
 #
 # Note: with --at-once every feed runs concurrently, so host load is roughly
-# (#feeds) x N file readers and (#feeds) x numsocks send threads.
+# (#feeds) x P file readers and (#feeds) x numsocks send threads.
 
 # To stop gracefully: touch /tmp/stop-e2sar-multi-loop-<lbid>
 # To stop urgently:   ./stop-gluex-multidata-sender.sh [--lbid 1|2]
@@ -31,13 +31,12 @@ RATE=-1.0
 CONTAINERPREFIX="e2sar-root-multi"
 LOOPPREFIX="/tmp/stop-e2sar-multi-loop"
 SINGLETONPREFIX="/tmp/e2sar-multi-loop-running"
-E2SAR_ROOT_VER="0.1.3a12"   # image must support --repeat/--numsocks (E2SAR 0.4.0rc1)
+E2SAR_ROOT_VER="0.1.3a13"   # image must support --repeat together with --parallel (E2SAR 0.4.0rc1)
 EJFATURIS=('ejfats://a6fd0e1f4cf64948ba7d5d30e1b604c4@ejfat-lb.es.net:18048/lb/60?sync=192.188.29.6:19054&data=192.188.29.54&data=[2001:400:a300::54]'
         'ejfats://fb14841f350d45fda2b730233deff0a8@ejfat-lb.es.net:18008/lb/334?sync=192.188.29.6:19010&data=192.188.29.10&data=[2001:400:a300::10]')
 
 BUFFER_SIZE=1
 PARALLEL=1
-PARALLEL_SET=false
 REPEAT=""
 NUMSOCKS=""
 LBID=1
@@ -79,7 +78,6 @@ while [[ $# -gt 0 ]]; do
             ;;
         --parallel)
             PARALLEL="$2"
-            PARALLEL_SET=true
             shift 2
             ;;
         --repeat)
@@ -122,22 +120,14 @@ if [[ -z "$MODE" ]]; then
     usage
 fi
 
-if [[ -n "$REPEAT" && "$PARALLEL_SET" == "true" ]]; then
-    echo "Error: --repeat and --parallel are mutually exclusive"
-    exit 1
-fi
-
 if [ "$LBID" -lt 1 ] || [ "$LBID" -gt 2 ]; then
     echo "Invalid LB ID, only 1 or 2 allowed"
     exit 1
 fi
 
-# Pass either --repeat or --parallel to e2sar-root (never both); --numsocks only when given
-if [[ -n "$REPEAT" ]]; then
-    CONCURRENCY_ARGS=(--repeat "${REPEAT}")
-else
-    CONCURRENCY_ARGS=(--parallel "${PARALLEL}")
-fi
+# Always pass --parallel; --repeat and --numsocks only when given
+CONCURRENCY_ARGS=(--parallel "${PARALLEL}")
+[[ -n "$REPEAT" ]] && CONCURRENCY_ARGS+=(--repeat "${REPEAT}")
 [[ -n "$NUMSOCKS" ]] && CONCURRENCY_ARGS+=(--numsocks "${NUMSOCKS}")
 
 SINGLETONFILE="${SINGLETONPREFIX}-${LBID}"
