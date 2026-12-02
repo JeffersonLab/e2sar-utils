@@ -15,15 +15,15 @@ called).
 **Usage:**
 
 ```bash
-./start-gluex-sender.sh [--lbid 1|2] [--parallel N | --repeat N] [--numsocks N] [--eventsize MB]
+./start-gluex-sender.sh [--lbid 1|2] [--parallel P] [--repeat N] [--numsocks N] [--eventsize MB]
 ```
 
 | Option | Default | Description |
 |--------|---------|-------------|
 | `--lbid N` | `1` | Load balancer to use. `1` = production/stable, `2` = testing only. Both sender and receiver must target the same LB. |
-| `--parallel N` | `1` | Number of concurrent file-reader child processes passed to `e2sar-root --parallel`. Values of 5–10 improve throughput significantly. Sends one copy of the dataset. |
-| `--repeat N` | — | Send N concurrent copies of the dataset under the same data ID (`e2sar-root --repeat N`): each file is read and sent N times at once by one `e2sar-root` process, so event numbers never collide. Mutually exclusive with `--parallel`. |
-| `--numsocks N` | `max(4, N)` | Segmenter send sockets/threads (`e2sar-root --numsocks`). Passed only when given; otherwise `e2sar-root` uses `max(4, N)` with N the `--repeat` or `--parallel` value. |
+| `--parallel P` | `1` | Number of files read at a time (`e2sar-root --parallel`), one child process per file. Values of 5–10 improve throughput significantly. |
+| `--repeat N` | — | Send N copies of the dataset under the same data ID (`e2sar-root --repeat N`): each file is read once and every batch is sent N times by one `e2sar-root` process, so event numbers never collide. Can be combined with `--parallel`. |
+| `--numsocks N` | `max(4, P × N)` | Segmenter send sockets/threads (`e2sar-root --numsocks`). Passed only when given; otherwise `e2sar-root` uses `max(4, P × N)`. |
 | `--eventsize MB` | `1` | EJFAT event (batch) size in MB (`--bufsize-mb` in `e2sar-root`). |
 
 **Stop gracefully:**
@@ -38,7 +38,7 @@ when it is present.  For an immediate kill, use `stop-gluex-sender.sh`.
 **Notes:**
 
 - Requires Podman and the `docker.io/ibaldin/e2sar-utils` image. The tag is pinned by
-  `E2SAR_ROOT_VER` in the script (currently `0.1.3a12`), the same in
+  `E2SAR_ROOT_VER` in the script (currently `0.1.3a13`), the same in
   `start-gluex-multidata-sender.sh`.
 - Data volume is hard-coded to `/nvme/haidis/gluex/eta3pi_trees/data2017`
   inside the container (mounted from the host path in the script).
@@ -47,7 +47,12 @@ when it is present.  For an immediate kill, use `stop-gluex-sender.sh`.
 - `e2sar-root` uses the `sendmmsg` send optimization by default (one syscall
   per EJFAT event instead of one per frame).
 - `--repeat` and `--numsocks` need image `0.1.3a12` or later; older images reject
-  them as unknown options. Keep `E2SAR_ROOT_VER` at a tag that supports them.
+  them as unknown options. Using `--repeat` together with `--parallel` needs
+  `0.1.3a13` or later, because `0.1.3a12` rejects the combination. Keep
+  `E2SAR_ROOT_VER` at a tag that supports them.
+- From `0.1.3a13`, `e2sar-root` prints a `[Send] ... goodput ... Gbps` line every
+  5 seconds, and its memory stays bounded by its in-flight limit (see the main
+  README).
 - Images built on E2SAR 0.4 refuse to open send sockets when the kernel caps
   the 3 MB send buffer (`Unable to open data socket: System socket buffer set
   too low`). On the sender host, check `sysctl net.core.wmem_max`. It must be
@@ -67,7 +72,7 @@ from one invocation, either all at once or one after another. See
 
 ```bash
 ./start-gluex-multidata-sender.sh -f /path/a:1 [-f /path/b:2 ...] --at-once|--sequential \
-    [--lbid 1|2] [--parallel N | --repeat N] [--numsocks N] [--eventsize MB] [--mtu N] [--rate R]
+    [--lbid 1|2] [--parallel P] [--repeat N] [--numsocks N] [--eventsize MB] [--mtu N] [--rate R]
 ```
 
 | Option | Default | Description |
@@ -75,14 +80,14 @@ from one invocation, either all at once or one after another. See
 | `-f <path>:<dataid>` | — | Data directory and data ID for one feed (repeatable, at least one required). |
 | `--at-once` / `--sequential` | — | Run all feeds concurrently, or one at a time in order (exactly one required). |
 | `--lbid N` | `1` | Load balancer to use. `1` = production/stable, `2` = testing only. |
-| `--parallel N` | `1` | Concurrent file streams within each feed (`e2sar-root --parallel`). |
-| `--repeat N` | — | Send N concurrent copies of each feed under its own data ID (`e2sar-root --repeat`). Mutually exclusive with `--parallel`. |
-| `--numsocks N` | `max(4, N)` | Segmenter send sockets/threads per feed. Passed only when given. |
+| `--parallel P` | `1` | Files read at a time within each feed (`e2sar-root --parallel`). |
+| `--repeat N` | — | Send N copies of each feed under its own data ID (`e2sar-root --repeat`); each file is read once. Can be combined with `--parallel`. |
+| `--numsocks N` | `max(4, P × N)` | Segmenter send sockets/threads per feed. Passed only when given. |
 | `--eventsize MB` | `1` | EJFAT event (batch) size in MB. |
 | `--mtu N` | `9000` | MTU in bytes. |
 | `--rate R` | `-1.0` | Send rate in Gbps per feed (`-1.0` = unlimited). |
 
-With `--at-once`, host load is roughly (#feeds) × N file readers and
+With `--at-once`, host load is roughly (#feeds) × P file readers and
 (#feeds) × numsocks send threads.
 
 Do **not** repeat the same data ID across `-f` feeds to multiply load: each

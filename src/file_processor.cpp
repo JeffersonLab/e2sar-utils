@@ -24,22 +24,24 @@ bool writeAll(int fd, const void* buf, size_t n) {
     return true;
 }
 
+// Per-file read statistics. These count what this reader produced (batches read from
+// the file and handed on), not what went out on the wire: with --repeat each batch is
+// sent several times, and the parent reports what was actually sent.
 struct StreamingStats {
-    size_t total_events_processed = 0;
-    size_t total_batches_sent     = 0;
-    size_t total_bytes_sent       = 0;
+    size_t total_events_read  = 0;
+    size_t total_batches_read = 0;
+    size_t total_bytes_read   = 0;
 
     void addBatch(size_t events, size_t bytes) {
-        total_events_processed += events;
-        total_batches_sent++;
-        total_bytes_sent   += bytes;
+        total_events_read += events;
+        total_batches_read++;
+        total_bytes_read  += bytes;
     }
 
     void printProgress(std::ostringstream& o) const {
-        auto timestamp = boost::chrono::high_resolution_clock::now();
-        o << "  EJFAT Events: " << total_batches_sent
-          << " | Physics Events: " << total_events_processed
-          << " | MB sent: " << (total_bytes_sent / (1024.0 * 1024.0));
+        o << "  Batches read: " << total_batches_read
+          << " | Physics events read: " << total_events_read
+          << " | MB read: " << (total_bytes_read / (1024.0 * 1024.0));
     }
 };
 
@@ -50,6 +52,18 @@ void thread_print(size_t file_idx, const std::ostringstream& oss) {
 
 void freeBuffer(boost::any a) {
     delete boost::any_cast<std::vector<double>*>(a);
+}
+
+// Branch binding: bindBranches() first turns every branch off, then bindBranch()
+// turns on and binds only the branches the schema uses. Without this, GetEntry()
+// decompresses every branch in the tree, which made reads about 2.5x slower on both
+// test schemas with identical output (specs/12-01-2026-root-read-optimization.md).
+// A split object branch such as a TLorentzVector is enabled by its top-level name,
+// which also enables its sub-branches.
+template <typename T>
+void bindBranch(TTree* tree, const char* name, T* addr) {
+    tree->SetBranchStatus(name, 1);
+    tree->SetBranchAddress(name, addr);
 }
 
 } // namespace
@@ -151,7 +165,7 @@ bool RootFileProcessor::process(const std::string& file_path,
 
                 stats.addBatch(events_in_batch, buffer_size);
 
-                if (stats.total_batches_sent % 10 == 0) {
+                if (stats.total_batches_read % 10 == 0) {
                     std::ostringstream oss;
                     stats.printProgress(oss);
                     thread_print(file_index_, oss);
@@ -170,7 +184,7 @@ bool RootFileProcessor::process(const std::string& file_path,
                 }
                 stats.addBatch(events_in_batch, nbytes);
 
-                if (stats.total_batches_sent % 10 == 0) {
+                if (stats.total_batches_read % 10 == 0) {
                     std::ostringstream oss;
                     stats.printProgress(oss);
                     thread_print(file_index_, oss);
@@ -216,18 +230,19 @@ bool RootFileProcessor::process(const std::string& file_path,
 // ── ToyFileProcessor ─────────────────────────────────────────────────────────
 
 void ToyFileProcessor::bindBranches(TTree* tree) {
-    tree->SetBranchAddress("mag_plus_rec",       &mag_plus_rec_);
-    tree->SetBranchAddress("theta_plus_rec",     &theta_plus_rec_);
-    tree->SetBranchAddress("phi_plus_rec",       &phi_plus_rec_);
-    tree->SetBranchAddress("mag_neg_rec",        &mag_neg_rec_);
-    tree->SetBranchAddress("theta_neg_rec",      &theta_neg_rec_);
-    tree->SetBranchAddress("phi_neg_rec",        &phi_neg_rec_);
-    tree->SetBranchAddress("mag_neutral1_rec",   &mag_neutral1_rec_);
-    tree->SetBranchAddress("theta_neutral1_rec", &theta_neutral1_rec_);
-    tree->SetBranchAddress("phi_neutral1_rec",   &phi_neutral1_rec_);
-    tree->SetBranchAddress("mag_neutral2_rec",   &mag_neutral2_rec_);
-    tree->SetBranchAddress("theta_neutral2_rec", &theta_neutral2_rec_);
-    tree->SetBranchAddress("phi_neutral2_rec",   &phi_neutral2_rec_);
+    tree->SetBranchStatus("*", 0);
+    bindBranch(tree, "mag_plus_rec",       &mag_plus_rec_);
+    bindBranch(tree, "theta_plus_rec",     &theta_plus_rec_);
+    bindBranch(tree, "phi_plus_rec",       &phi_plus_rec_);
+    bindBranch(tree, "mag_neg_rec",        &mag_neg_rec_);
+    bindBranch(tree, "theta_neg_rec",      &theta_neg_rec_);
+    bindBranch(tree, "phi_neg_rec",        &phi_neg_rec_);
+    bindBranch(tree, "mag_neutral1_rec",   &mag_neutral1_rec_);
+    bindBranch(tree, "theta_neutral1_rec", &theta_neutral1_rec_);
+    bindBranch(tree, "phi_neutral1_rec",   &phi_neutral1_rec_);
+    bindBranch(tree, "mag_neutral2_rec",   &mag_neutral2_rec_);
+    bindBranch(tree, "theta_neutral2_rec", &theta_neutral2_rec_);
+    bindBranch(tree, "phi_neutral2_rec",   &phi_neutral2_rec_);
 }
 
 void ToyFileProcessor::appendEntry(std::vector<double>& batch) {
@@ -254,13 +269,14 @@ void ToyFileProcessor::printSample(std::ostringstream &o) const {
 // ── GluexFileProcessor ───────────────────────────────────────────────────────
 
 void GluexFileProcessor::bindBranches(TTree* tree) {
-    tree->SetBranchAddress("pip_p4_kin",   &pip_rec_);
-    tree->SetBranchAddress("pim_p4_kin",   &pim_rec_);
-    tree->SetBranchAddress("g1_p4_kin",    &g1_rec_);
-    tree->SetBranchAddress("g2_p4_kin",    &g2_rec_);
-    tree->SetBranchAddress("imass_kfit",   &imass_kfit_);
-    tree->SetBranchAddress("imassGG_kfit", &imassGG_kfit_);
-    tree->SetBranchAddress("kfit_prob",    &kfit_prob_);
+    tree->SetBranchStatus("*", 0);
+    bindBranch(tree, "pip_p4_kin",   &pip_rec_);
+    bindBranch(tree, "pim_p4_kin",   &pim_rec_);
+    bindBranch(tree, "g1_p4_kin",    &g1_rec_);
+    bindBranch(tree, "g2_p4_kin",    &g2_rec_);
+    bindBranch(tree, "imass_kfit",   &imass_kfit_);
+    bindBranch(tree, "imassGG_kfit", &imassGG_kfit_);
+    bindBranch(tree, "kfit_prob",    &kfit_prob_);
 }
 
 void GluexFileProcessor::appendEntry(std::vector<double>& batch) {

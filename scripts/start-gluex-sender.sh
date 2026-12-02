@@ -9,16 +9,17 @@
 
 # Options:
 #  --lbid       Which load balancer URL to use (1 is default, production/stable, 2 is for testing only)
-#  --parallel   How many parallel file readers to start (1 is the default)
-#  --repeat     Send N concurrent copies of the data under the same data ID
-#               (mutually exclusive with --parallel)
-#  --numsocks   Number of Segmenter send sockets/threads (default: max(4, N) where N
-#               is the --repeat or --parallel value)
+#  --parallel   How many files to read at a time (1 is the default)
+#  --repeat     Send every batch N times under the same data ID; each file is still
+#               read only once (can be combined with --parallel)
+#  --numsocks   Number of Segmenter send sockets/threads (default: max(4, P x N) where P
+#               is the --parallel value and N the --repeat value)
 #  --eventsize  How big EJFAT events should be in MB (1MB is the default)
 
-# To make things run faster, increase the PARALLEL setting - that is the number of file reader child processes. Between 5-10 makes sense
-# To push more data than one copy of the dataset, use --repeat N instead: each file is
-# read and sent N times concurrently by one e2sar-root process, so event numbers stay unique.
+# To read faster, increase PARALLEL, the number of file reader child processes; 5-10 makes sense.
+# To push more data than one copy of the dataset, add --repeat N: one e2sar-root process
+# reads each file once and sends every batch N times, so event numbers stay unique and
+# the reading cost stays at PARALLEL reader cores.
 
 # To let it exit gracefully you can do `touch /tmp/stop-e2sar-loop`.
 # If you need to kill it urgently use ./stop-gluex-sender [--lbid 1 or 2]]
@@ -31,19 +32,18 @@ DATAVOL=/nvme/haidis/gluex/eta3pi_trees/data2017
 CONTAINERPREFIX="e2sar-root"
 LOOPPREFIX="/tmp/stop-e2sar-loop"
 SINGLETONPREFIX="/tmp/e2sar-loop-running"
-E2SAR_ROOT_VER="0.1.3a12"   # image must support --repeat/--numsocks (E2SAR 0.4.0rc1)
+E2SAR_ROOT_VER="0.1.3a13"   # image must support --repeat together with --parallel (E2SAR 0.4.0rc1)
 EJFATURIS=('ejfats://a6fd0e1f4cf64948ba7d5d30e1b604c4@ejfat-lb.es.net:18048/lb/60?sync=192.188.29.6:19054&data=192.188.29.54&data=[2001:400:a300::54]'
         'ejfats://fb14841f350d45fda2b730233deff0a8@ejfat-lb.es.net:18008/lb/334?sync=192.188.29.6:19010&data=192.188.29.10&data=[2001:400:a300::10]')
 
 BUFFER_SIZE=1
 PARALLEL=1
-PARALLEL_SET=false
 REPEAT=""
 NUMSOCKS=""
 LBID=1
 
 usage() {
-    head -26 "$0" | tail -24
+    head -27 "$0" | tail -25
     exit 0
 }
 
@@ -55,7 +55,6 @@ while [[ $# -gt 0 ]]; do
             ;;
         --parallel)
             PARALLEL="$2"
-            PARALLEL_SET=true
             shift 2
             ;;
         --repeat)
@@ -80,17 +79,9 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-if [[ -n "$REPEAT" && "$PARALLEL_SET" == "true" ]]; then
-        echo "Error: --repeat and --parallel are mutually exclusive"
-        exit 1
-fi
-
-# Pass either --repeat or --parallel to e2sar-root (never both); --numsocks only when given
-if [[ -n "$REPEAT" ]]; then
-        CONCURRENCY_ARGS=(--repeat "${REPEAT}")
-else
-        CONCURRENCY_ARGS=(--parallel "${PARALLEL}")
-fi
+# Always pass --parallel; --repeat and --numsocks only when given
+CONCURRENCY_ARGS=(--parallel "${PARALLEL}")
+[[ -n "$REPEAT" ]] && CONCURRENCY_ARGS+=(--repeat "${REPEAT}")
 [[ -n "$NUMSOCKS" ]] && CONCURRENCY_ARGS+=(--numsocks "${NUMSOCKS}")
 
 SINGLETONFILE=${SINGLETONPREFIX}-${LBID}

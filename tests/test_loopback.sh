@@ -17,13 +17,16 @@
 #   --bufsize N        Batch size in MB (default: 1)
 #   --mtu N            MTU size (default: 9000)
 #   --files N          Number of file entries (default: 2; same file repeated N times)
-#   --parallel N       Pass --parallel N to the sender (default: not passed -> sender default 4)
-#   --repeat N         Pass --repeat N to the sender: N concurrent copies of every file
-#                      (mutually exclusive with --parallel; expects N x batches of one copy)
+#   --parallel N       Pass --parallel N to the sender: files read at a time
+#                      (default: not passed -> sender default 4, or 1 with --repeat)
+#   --repeat N         Pass --repeat N to the sender: each file is read once and every
+#                      batch is sent N times (expects N x batches read)
 #   --dir-mode         Use --dir instead of positional file list
 #   --dataid N         Data ID passed to E2SAR Segmenter (default: 0)
 #   --rate R           Send rate in Gbps passed to Segmenter (default: -1.0 = no limit)
-#   --numsocks N       Pass --numsocks N to the sender (default: not passed -> max(4, N))
+#   --numsocks N       Pass --numsocks N to the sender (default: not passed -> max(4, P x N))
+#   --max-inflight N   Pass --max-inflight N to the sender (default: not passed)
+#   --report-interval S  Pass --report-interval S to the sender (default: not passed -> 5)
 #   --no-sendmmsg      Pass --no-sendmmsg to the sender (A/B against the sendmmsg default)
 #   --nosave           Pass --nosave to receiver; verify by log instead of file count
 #   --help             Show this help message
@@ -42,7 +45,9 @@ DIR_MODE=false
 LINK_DIR=""
 DATAID=0
 RATE=-1.0
-NUM_SOCKS=""    # empty = don't pass --numsocks (sender picks max(4, N))
+NUM_SOCKS=""    # empty = don't pass --numsocks (sender picks max(4, P x N))
+MAX_INFLIGHT="" # empty = don't pass --max-inflight
+REPORT_INTERVAL="" # empty = don't pass --report-interval
 NO_SENDMMSG=false
 NOSAVE=false
 SCHEMA=toy   # toy | gluex
@@ -66,7 +71,7 @@ YELLOW='\033[1;33m'
 NC='\033[0m' # No Color
 
 usage() {
-    head -29 "$0" | tail -26
+    head -33 "$0" | tail -30
     exit 0
 }
 
@@ -160,6 +165,14 @@ while [[ $# -gt 0 ]]; do
             REPEAT="$2"
             shift 2
             ;;
+        --max-inflight)
+            MAX_INFLIGHT="$2"
+            shift 2
+            ;;
+        --report-interval)
+            REPORT_INTERVAL="$2"
+            shift 2
+            ;;
         --no-sendmmsg)
             NO_SENDMMSG=true
             shift
@@ -177,11 +190,6 @@ while [[ $# -gt 0 ]]; do
             ;;
     esac
 done
-
-if [[ -n "$REPEAT" && -n "$PARALLEL" ]]; then
-    log_error "--repeat and --parallel are mutually exclusive"
-    exit 1
-fi
 
 # Resolve schema-specific defaults
 if [[ "$SCHEMA" == "gluex" ]]; then
@@ -226,6 +234,7 @@ echo "  Batch size:  $BUFSIZE_MB MB"
 echo "  MTU:         $MTU"
 echo "  Rate:        $RATE Gbps"
 echo "  Num sockets: ${NUM_SOCKS:-(sender default)}"
+echo "  Max inflight: ${MAX_INFLIGHT:-(sender default)}"
 echo "  No sendmmsg: $NO_SENDMMSG"
 echo "  Data ID:     $DATAID"
 echo "  No-save:     $NOSAVE"
@@ -262,11 +271,7 @@ if ! kill -0 "$RECV_PID" 2>/dev/null; then
 fi
 
 # Start sender
-if [[ -n "$REPEAT" ]]; then
-    log_info "Starting sender with $NUM_FILES file(s), $REPEAT copies each..."
-else
-    log_info "Starting sender with $NUM_FILES file(s), ${PARALLEL:-default} at a time..."
-fi
+log_info "Starting sender with $NUM_FILES file(s), ${PARALLEL:-default} at a time, ${REPEAT:-1} copies each..."
 cd "$PROJECT_ROOT"
 
 if [[ "$DIR_MODE" == "true" ]]; then
@@ -282,11 +287,13 @@ else
 fi
 
 # Pass concurrency/socket options only when explicitly requested, so the sender's
-# own defaults (numsocks = max(4, N)) are exercised otherwise.
+# own defaults (numsocks = max(4, P x N), in-flight limit) are exercised otherwise.
 EXTRA_SEND_ARGS=()
 [[ -n "$PARALLEL" ]]  && EXTRA_SEND_ARGS+=(--parallel "$PARALLEL")
 [[ -n "$REPEAT" ]]    && EXTRA_SEND_ARGS+=(--repeat "$REPEAT")
 [[ -n "$NUM_SOCKS" ]] && EXTRA_SEND_ARGS+=(--numsocks "$NUM_SOCKS")
+[[ -n "$MAX_INFLIGHT" ]] && EXTRA_SEND_ARGS+=(--max-inflight "$MAX_INFLIGHT")
+[[ -n "$REPORT_INTERVAL" ]] && EXTRA_SEND_ARGS+=(--report-interval "$REPORT_INTERVAL")
 [[ "$NO_SENDMMSG" == "true" ]] && EXTRA_SEND_ARGS+=(--no-sendmmsg)
 
 SEND_EXIT=0
@@ -311,39 +318,53 @@ fi
 log_info "Sender completed successfully"
 
 # Extract sender statistics
-BUFFERS_SENT=$(grep "Total batches submitted:" "$SEND_LOG" | awk '{print $NF}')
+BUFFERS_QUEUED=$(grep "Total batches submitted:" "$SEND_LOG" | awk '{print $NF}')
+BUFFERS_SENT=$(grep "Total batches sent:" "$SEND_LOG" | awk '{print $NF}')
 SEND_ERRORS=$(grep "Send errors:" "$SEND_LOG" | awk '{print $NF}')
+GOODPUT=$(grep "^Goodput (Gbps):" "$SEND_LOG" | awk '{print $NF}')
 THROUGHPUT=$(grep "Estimated effective throughput" "$SEND_LOG" | awk '{print $NF}')
 SEND_SOCKS=$(awk '/^  Send sockets:/{print $NF}' "$SEND_LOG" | tail -1)
 SEND_OPTS=$(awk '/^  Optimizations:/{print $NF}' "$SEND_LOG" | tail -1)
-# Each child stream prints "[File i]   EJFAT Events: N | ..." progress lines; the last
-# one per stream index is its final batch count. With --repeat every copy of a file
-# must produce the same count, and the grand total must be N x one copy.
-STREAM_BATCHES=$(awk '/^\[File [0-9]+\] +EJFAT Events:/ { last[$2] = $5 } END { for (k in last) print last[k] }' "$SEND_LOG")
+INFLIGHT_LIMIT=$(awk '/^In-flight limit:/{print $3}' "$SEND_LOG" | tail -1)
+# Highest "in flight k/K" seen in the periodic and final [Send] lines.
+INFLIGHT_PEAK=$(awk '/^\[Send\]/ { for (i = 1; i < NF; i++) if ($i == "flight") { split($(i+1), a, "/"); if (a[1] > m) m = a[1] } } END { print m + 0 }' "$SEND_LOG")
+# Each child stream prints "[File i]   Batches read: N | ..." progress lines; the last
+# one per stream index is its final count of batches read from that file.
+STREAM_BATCHES=$(awk '/^\[File [0-9]+\] +Batches read:/ { last[$2] = $5 } END { for (k in last) print last[k] }' "$SEND_LOG")
+BATCHES_READ=$(echo "$STREAM_BATCHES" | awk '{ s += $1 } END { print s + 0 }')
 
-log_info "Sender stats: $BUFFERS_SENT batches sent, $SEND_ERRORS errors, ${THROUGHPUT} Gbps"
-log_info "Sender config: send sockets=${SEND_SOCKS:-?}, optimizations=${SEND_OPTS:-?}"
+log_info "Sender stats: $BATCHES_READ batches read, $BUFFERS_QUEUED queued, $BUFFERS_SENT sent, $SEND_ERRORS errors"
+log_info "Sender rates: goodput ${GOODPUT:-?} Gbps, estimated throughput ${THROUGHPUT:-?} Gbps"
+log_info "Sender config: send sockets=${SEND_SOCKS:-?}, optimizations=${SEND_OPTS:-?}, in flight peak ${INFLIGHT_PEAK}/${INFLIGHT_LIMIT:-?}"
 
-REPEAT_CHECK_OK=true
-if [[ -n "$REPEAT" ]]; then
-    NUM_STREAMS=$(echo "$STREAM_BATCHES" | grep -c . || true)
-    EXPECTED_STREAMS=$((NUM_FILES * REPEAT))
-    UNIQUE_COUNTS=$(echo "$STREAM_BATCHES" | sort -u | grep -c . || true)
-    PER_COPY=$(echo "$STREAM_BATCHES" | head -1)
-    EXPECTED_TOTAL=$(( ${PER_COPY:-0} * EXPECTED_STREAMS ))
-    log_info "Repeat check: $NUM_STREAMS stream(s) (expected $EXPECTED_STREAMS), ${PER_COPY:-?} batches per copy, expected total $EXPECTED_TOTAL"
-    if [[ "$NUM_STREAMS" -ne "$EXPECTED_STREAMS" ]]; then
-        log_error "Expected $EXPECTED_STREAMS sender streams with --repeat $REPEAT, saw $NUM_STREAMS"
-        REPEAT_CHECK_OK=false
-    fi
-    if [[ "$UNIQUE_COUNTS" -ne 1 ]]; then
-        log_error "Copies produced different batch counts: $(echo $STREAM_BATCHES)"
-        REPEAT_CHECK_OK=false
-    fi
-    if [[ "$BUFFERS_SENT" -ne "$EXPECTED_TOTAL" ]]; then
-        log_error "Expected $EXPECTED_TOTAL batches submitted (${REPEAT} x copies), sender reports $BUFFERS_SENT"
-        REPEAT_CHECK_OK=false
-    fi
+# Send accounting: every file is read once (NUM_FILES streams with equal counts, since
+# they are all the same file), every batch is sent REPEAT times, and every queued copy
+# must have been sent.
+SEND_CHECK_OK=true
+COPIES=${REPEAT:-1}
+NUM_STREAMS=$(echo "$STREAM_BATCHES" | grep -c . || true)
+UNIQUE_COUNTS=$(echo "$STREAM_BATCHES" | sort -u | grep -c . || true)
+EXPECTED_TOTAL=$(( BATCHES_READ * COPIES ))
+log_info "Send check: $NUM_STREAMS stream(s) (expected $NUM_FILES), $BATCHES_READ batches read x $COPIES = $EXPECTED_TOTAL expected sent"
+if [[ "$NUM_STREAMS" -ne "$NUM_FILES" ]]; then
+    log_error "Expected $NUM_FILES reader streams, saw $NUM_STREAMS"
+    SEND_CHECK_OK=false
+fi
+if [[ "$UNIQUE_COUNTS" -ne 1 ]]; then
+    log_error "Streams read different batch counts: $(echo $STREAM_BATCHES)"
+    SEND_CHECK_OK=false
+fi
+if [[ "$BUFFERS_QUEUED" -ne "$EXPECTED_TOTAL" ]] || [[ "$BUFFERS_SENT" -ne "$EXPECTED_TOTAL" ]]; then
+    log_error "Expected $EXPECTED_TOTAL batches queued and sent, sender reports $BUFFERS_QUEUED queued / $BUFFERS_SENT sent"
+    SEND_CHECK_OK=false
+fi
+if ! awk -v g="${GOODPUT:-0}" 'BEGIN { exit !(g > 0) }'; then
+    log_error "Final goodput line missing or zero: '${GOODPUT}'"
+    SEND_CHECK_OK=false
+fi
+if [[ -n "$INFLIGHT_LIMIT" ]] && [[ "$INFLIGHT_PEAK" -gt "$INFLIGHT_LIMIT" ]]; then
+    log_error "In-flight peak $INFLIGHT_PEAK exceeds the limit $INFLIGHT_LIMIT"
+    SEND_CHECK_OK=false
 fi
 
 # Wait for receiver to process remaining data (with timeout)
@@ -406,15 +427,18 @@ echo "  Files:            $NUM_FILES"
 [[ -n "$REPEAT" ]] && echo "  Repeat:           $REPEAT"
 echo "  Send sockets:     ${SEND_SOCKS:-?}"
 echo "  Optimizations:    ${SEND_OPTS:-?}"
+echo "  In flight peak:   ${INFLIGHT_PEAK}/${INFLIGHT_LIMIT:-?}"
+echo "  Batches read:     $BATCHES_READ"
 echo "  Buffers sent:     $BUFFERS_SENT"
 echo "  Batches received: $RECEIVED_EVENTS"
 echo "  Send errors:      $SEND_ERRORS"
-echo "  Throughput:       $THROUGHPUT Gbps"
+echo "  Goodput:          ${GOODPUT:-?} Gbps"
+echo "  Throughput:       $THROUGHPUT Gbps (estimated, frames x max payload)"
 [[ -n "$RECV_RATE" ]] && echo "  Recv rate:        $RECV_RATE Mbps"
 
 # Verify results
 if [[ "$RECEIVED_EVENTS" -ge "$BUFFERS_SENT" ]] && [[ "$SEND_ERRORS" -eq "0" ]] \
-   && [[ "$REPEAT_CHECK_OK" == "true" ]]; then
+   && [[ "$SEND_CHECK_OK" == "true" ]]; then
     echo ""
     log_info "${GREEN}TEST PASSED${NC} - All buffers received successfully"
     TEST_PASSED=true
@@ -428,8 +452,8 @@ else
     if [[ "$SEND_ERRORS" -ne "0" ]]; then
         log_error "  $SEND_ERRORS send errors occurred"
     fi
-    if [[ "$REPEAT_CHECK_OK" != "true" ]]; then
-        log_error "  --repeat batch-count check failed (see above)"
+    if [[ "$SEND_CHECK_OK" != "true" ]]; then
+        log_error "  send accounting check failed (see above)"
     fi
 
     log_warn "Receiver log tail:"

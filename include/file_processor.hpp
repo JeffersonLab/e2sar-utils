@@ -14,8 +14,11 @@ struct CommandLineArgs {
     std::string tree_name;
     std::vector<std::string> file_paths;
     std::string  dir_path;            // directory to scan for *.root files (alt to file_paths)
-    uint32_t     parallel_streams{4}; // max concurrent file streams; 4 is the CLI default
-    uint32_t     repeat{1};           // send each file this many times concurrently (--repeat)
+    uint32_t     parallel_streams{4}; // files read at a time when sending; 4 is the CLI default
+    uint32_t     repeat{1};           // send each batch this many times (--repeat); file read once
+    uint32_t     max_inflight{0};     // batches queued to E2SAR and not yet sent (--max-inflight)
+    double       report_interval_s{5.0}; // periodic goodput line interval, 0 = off
+    bool         dry_run{false};         // print effective sender settings and exit
     // E2SAR sending options
     bool send_data = false;
     std::string ejfat_uri;
@@ -43,7 +46,9 @@ struct CommandLineArgs {
     bool noSaveEvents = false;
 };
 
-// Defined in file_processor.cpp; also used by e2sar_root.cpp (receiveEvents, main).
+// Defined in file_processor.cpp. global_buffer_id is used only by the in-process
+// Segmenter path of RootFileProcessor::process(); the fork/pipe sender in
+// e2sar_root.cpp keeps its own send counters. cout_mutex serializes console output.
 extern std::atomic<size_t> global_buffer_id;
 extern std::mutex          cout_mutex;
 

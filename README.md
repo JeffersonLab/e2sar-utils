@@ -46,8 +46,8 @@ meson install -C build/
 ## e2sar_root usage
 
 ```
-Sender (files): e2sar-root --toy|--gluex --tree <name> --send --uri <uri> [--parallel N | --repeat N] [OPTIONS] <file1.root> ...
-Sender (dir):   e2sar-root --toy|--gluex --tree <name> --send --uri <uri> --dir <dir> [--parallel N | --repeat N] [OPTIONS]
+Sender (files): e2sar-root --toy|--gluex --tree <name> --send --uri <uri> [--parallel P] [--repeat N] [OPTIONS] <file1.root> ...
+Sender (dir):   e2sar-root --toy|--gluex --tree <name> --send --uri <uri> --dir <dir> [--parallel P] [--repeat N] [OPTIONS]
 Receiver:       e2sar-root --recv --uri <uri> [--recv-ip <ip>] [OPTIONS]
 Read-only:      e2sar-root --toy|--gluex --tree <name> [--dir <dir>] [<file.root> ...]
 ```
@@ -63,12 +63,15 @@ Read-only:      e2sar-root --toy|--gluex --tree <name> [--dir <dir>] [<file.root
 | `-r, --recv` | false | Enable E2SAR network receiving |
 | `-u, --uri <uri>` | — | EJFAT URI |
 | `--dir <path>` | — | Directory of `*.root` files (alternative to positional files) |
-| `--parallel N` | 4 | Max concurrent file streams when sending one copy of the data (mutually exclusive with `--repeat`) |
-| `--repeat N` | — | Send N copies of the data: every file is sent N times concurrently through one Segmenter, so event numbers stay unique under a single data ID. `--repeat 1` sends one copy, one file at a time (a baseline for scaling). Requires `--send`; mutually exclusive with `--parallel` |
+| `--parallel P` | 4 (1 with `--repeat`) | Number of files read at a time when sending |
+| `--repeat N` | — | Send N copies of the data: each file is read once and every batch is sent N times through one Segmenter, so event numbers stay unique under a single data ID. Without `--parallel`, files are read one at a time, so `--repeat 1` is a one-copy baseline. Requires `--send`; can be combined with `--parallel` |
 | `--bufsize-mb N` | 10 | Batch size in MB |
 | `--mtu N` | 1500 | MTU in bytes (max: 9000) |
 | `--rate R` | 1.0 | Send rate in Gbps (negative = no limit) |
-| `--numsocks N` | max(4, N) | Number of Segmenter send sockets/threads, where N is the `--repeat` or `--parallel` value (max 128) |
+| `--numsocks N` | max(4, P × N) | Number of Segmenter send sockets/threads, where P is the number of files read at a time and N the `--repeat` value (max 128) |
+| `--max-inflight K` | max(4, 2P, 2⌈numsocks/N⌉) | Maximum batches queued for sending and not yet sent. Readers wait when it is reached, so a slow network slows reading and no new files are opened. K × N must stay within 2047 (the default is capped to fit) |
+| `--report-interval S` | 5 | Seconds between `[Send]` goodput lines while sending (0 = final line only) |
+| `--dry-run` | false | Print the effective sender settings (files at a time, copies, send sockets, in-flight limit) and exit |
 | `--no-sendmmsg` | false | Disable the `sendmmsg` send optimization (selected by default; falls back with a warning if E2SAR was built without it) |
 | `--dataid N` | 0 | Data ID passed to E2SAR Segmenter |
 | `--recv-ip <ip>` | — | IP address for receiver |
@@ -102,11 +105,16 @@ Read-only:      e2sar-root --toy|--gluex --tree <name> [--dir <dir>] [<file.root
   -u "ejfat://token@host:port/lb/1?data=ip:port" \
   --dir data/ --parallel 8 --mtu 9000
 
-# Send 3 concurrent copies of a GlueX dataset under one data ID
-# (each file is read 3 times in parallel; numsocks defaults to max(4, 3) = 4)
+# Send 3 copies of a GlueX dataset under one data ID
+# (each file is read once and every batch is sent 3 times; numsocks defaults to max(4, 3) = 4)
 ./build/bin/e2sar-root --gluex -t myTree --send \
   -u "ejfat://token@host:port/lb/1?data=ip:port" \
   --dir data/ --repeat 3 --mtu 9000
+
+# Same, reading 2 files at a time (numsocks defaults to max(4, 2 x 3) = 6)
+./build/bin/e2sar-root --gluex -t myTree --send \
+  -u "ejfat://token@host:port/lb/1?data=ip:port" \
+  --dir data/ --repeat 3 --parallel 2 --mtu 9000
 
 # Send GlueX data with jumbo frames, rate-limited
 ./build/bin/e2sar-root --gluex -t myTree --send \
@@ -119,11 +127,25 @@ Read-only:      e2sar-root --toy|--gluex --tree <name> [--dir <dir>] [<file.root
   --recv-ip 127.0.0.1 -o output_{:06d}.dat
 ```
 
-### `--dir` and `--parallel`
+### `--dir`, `--parallel` and `--repeat`
 
 `--dir <path>` scans the directory non-recursively for `*.root` files (sorted alphabetically) and uses them as the file list. It is mutually exclusive with positional file arguments.
 
-`--parallel N` (default: 4) caps how many files are read and sent concurrently. Files are processed in sequential rounds of N: each round forks N child processes (one per file), sends their data through a shared Segmenter, then reaps all children before starting the next round. After all rounds complete, `stopThreads()` ensures the send queue is fully drained before the process exits.
+`--parallel P` (default: 4) caps how many files are read at a time. Files are processed in sequential rounds of P: each round forks P child processes (one per file), sends their data through a shared Segmenter, then reaps all children before starting the next round. After all rounds complete, `stopThreads()` ensures the send queue is fully drained before the process exits.
+
+`--repeat N` sends every batch N times. Each file is still read once: the parent queues the same buffer N times and frees it after the last copy is sent. Each copy gets its own event number, so the copies of one batch have consecutive event numbers and count as separate events at the load balancer and the reassembler.
+
+### Back-pressure, goodput and memory
+
+The sender limits how many batches are in flight: queued for sending and not yet sent (`--max-inflight`). When the limit is reached, the parent stops taking batches off the pipes, the child processes stop reading ROOT, and the next round of files waits. Sender memory stays at about (K + 2P) × `--bufsize-mb` above the fixed overhead of the libraries (about 175 MB on macOS), whatever the file size or send rate.
+
+While sending, the parent prints a goodput line every `--report-interval` seconds and a final one at the end:
+
+```
+[Send] 10.0 s | batches sent 590 (+120) | 590.0 MB | goodput 0.50 Gbps (last 2.0 s), 0.49 Gbps avg | in flight 4/4 | errors 0
+```
+
+Goodput counts the payload of batches E2SAR has finished sending (headers excluded). If `in flight` stays at the limit, sending is the bottleneck; if it stays near 0, reading is. The child processes print `Batches read | Physics events read | MB read` lines, which count reading only. The final statistics include `Total batches sent`, `Total payload sent (MB)` and `Goodput (Gbps)`.
 
 ```bash
 # Process 7 files in rounds of 3 (rounds: 3+3+1)
@@ -158,12 +180,15 @@ The test script starts a receiver on the loopback interface, runs the sender, wa
 |--------|---------|-------------|
 | `--toy` / `--gluex` | `--toy` | Event schema |
 | `--files N` | 2 | Number of file streams |
-| `--parallel N` | 4 | Max concurrent streams (`--parallel` passed to sender) |
+| `--parallel N` | not passed | Files read at a time (`--parallel` passed to sender) |
+| `--repeat N` | not passed | Copies of every batch (`--repeat` passed to sender); checks N × batches read were sent |
 | `--dir-mode` | false | Use `--dir` with symlinks instead of positional files |
 | `--bufsize N` | 1 | Batch size in MB |
 | `--mtu N` | 9000 | MTU size |
 | `--rate R` | -1.0 | Send rate in Gbps (-1 = no limit) |
-| `--numsocks N` | 4 | Segmenter send sockets |
+| `--numsocks N` | not passed | Segmenter send sockets (sender default max(4, P × N)) |
+| `--max-inflight N` | not passed | In-flight batch limit passed to the sender |
+| `--report-interval S` | not passed | Goodput line interval passed to the sender |
 | `--dataid N` | 0 | Data ID |
 | `--timeout N` | 30 | Receiver wait time in seconds |
 

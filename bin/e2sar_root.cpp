@@ -22,6 +22,8 @@
 #include <future>
 #include <filesystem>
 #include <algorithm>
+#include <condition_variable>
+#include <mutex>
 
 namespace po = boost::program_options;
 
@@ -119,70 +121,235 @@ static bool readAll(int fd, void* buf, size_t n) {
     return true;
 }
 
-void freeRawBuffer(boost::any a) {
-    delete[] boost::any_cast<uint8_t*>(a);
+// ── Send-side accounting, in-flight limit, fan-out ───────────────────────────
+//
+// Every batch read from a child's pipe goes into one heap buffer that E2SAR sends
+// `copies` times (--repeat N; 1 otherwise). E2SAR only reads the payload and calls the
+// callback once per queued copy after _send(), so the buffer is shared through a
+// reference count and freed by the callback of the last copy.
+//
+// The in-flight limit (--max-inflight) caps how many batch buffers are queued to E2SAR
+// and not yet fully sent. A reader thread takes a slot before reading the next batch
+// off its pipe; when none is free it blocks, its pipe fills, the child blocks in
+// write() and stops reading ROOT, and the round (and the next fork) waits. Without
+// this, nothing pushes back when --rate is not set: E2SAR's dispatcher moves events
+// into its thread pool's unbounded queue as fast as they arrive.
+
+// Counters for what was queued to and sent by the Segmenter. "Sent" means the E2SAR
+// callback for that copy ran, i.e. _send() returned; failed frames are counted by
+// E2SAR in getSendStats().errCnt.
+struct SendCounters {
+    std::atomic<uint64_t> copies_queued{0};
+    std::atomic<uint64_t> copies_sent{0};
+    std::atomic<uint64_t> bytes_sent{0};
+};
+
+class InflightLimiter {
+public:
+    explicit InflightLimiter(uint32_t limit) : limit_(limit) {}
+
+    void acquire() {
+        std::unique_lock<std::mutex> lk(m_);
+        cv_.wait(lk, [this] { return inflight_ < limit_; });
+        ++inflight_;
+    }
+    void release() {
+        {
+            std::lock_guard<std::mutex> lk(m_);
+            --inflight_;
+        }
+        cv_.notify_one();
+    }
+    uint32_t current() const {
+        std::lock_guard<std::mutex> lk(m_);
+        return inflight_;
+    }
+    uint32_t limit() const { return limit_; }
+
+private:
+    const uint32_t          limit_;
+    uint32_t                inflight_{0};
+    mutable std::mutex      m_;
+    std::condition_variable cv_;
+};
+
+// One batch shared by all of its copies. Copyable as a raw pointer, which is what
+// boost::any needs for the E2SAR callback argument.
+struct SharedBatch {
+    uint8_t*              data;
+    uint64_t              nbytes;
+    std::atomic<uint32_t> refs;
+    InflightLimiter*      limiter;
+    SendCounters*         counters;
+};
+
+// Drop `n` references; the last one frees the buffer and returns the in-flight slot.
+static void releaseRefs(SharedBatch* b, uint32_t n) {
+    if (n == 0) return;
+    if (b->refs.fetch_sub(n) == n) {
+        delete[] b->data;
+        b->limiter->release();
+        delete b;
+    }
+}
+
+// E2SAR callback: runs once per queued copy, on a send worker thread, after _send().
+static void onCopySent(boost::any a) {
+    auto* b = boost::any_cast<SharedBatch*>(a);
+    b->counters->copies_sent.fetch_add(1);
+    b->counters->bytes_sent.fetch_add(b->nbytes);
+    releaseRefs(b, 1);
 }
 
 static const int PIPE_MAX_RETRIES = 10000;
 
-bool parentReaderLoop(int pipe_read_fd, e2sar::Segmenter* seg, size_t file_idx) {
+bool parentReaderLoop(int pipe_read_fd, e2sar::Segmenter* seg, size_t file_idx,
+                      uint32_t copies, InflightLimiter* limiter, SendCounters* counters) {
+    auto fail = [&](const std::string& msg) {
+        std::lock_guard<std::mutex> lock(cout_mutex);
+        std::cerr << "[Pipe " << file_idx << "] " << msg << std::endl;
+        close(pipe_read_fd);
+        return false;
+    };
+
     while (true) {
         uint64_t nbytes = 0;
-        if (!readAll(pipe_read_fd, &nbytes, sizeof(nbytes))) {
-            std::lock_guard<std::mutex> lock(cout_mutex);
-            std::cerr << "[Pipe " << file_idx << "] Read error on size header" << std::endl;
-            close(pipe_read_fd);
-            return false;
-        }
+        if (!readAll(pipe_read_fd, &nbytes, sizeof(nbytes)))
+            return fail("Read error on size header");
         if (nbytes == 0) break;  // end-of-stream sentinel
+
+        // Back-pressure: wait for a free in-flight slot before taking the payload off the
+        // pipe. While this blocks, the child blocks in write() and stops reading ROOT.
+        limiter->acquire();
 
         auto* buf = new uint8_t[nbytes];
         if (!readAll(pipe_read_fd, buf, nbytes)) {
-            std::lock_guard<std::mutex> lock(cout_mutex);
-            std::cerr << "[Pipe " << file_idx << "] Read error on batch data" << std::endl;
             delete[] buf;
-            close(pipe_read_fd);
-            return false;
+            limiter->release();
+            return fail("Read error on batch data");
         }
 
-        // Event number 0 = let the Segmenter assign the next one. Passing an explicit
-        // number is not safe from several reader threads: addToSendQueue() stores it with
-        // userEventNum.exchange(n) and then takes userEventNum++ in a separate step, so
-        // concurrent callers can end up with the same number. The reassembler keys
-        // batches on (eventNum, dataId), so a duplicate merges or overwrites a batch.
-        // The Segmenter's own counter starts at 0 and is a single atomic increment.
-        global_buffer_id.fetch_add(1);  // batch count for the final statistics
-        bool sent = false;
-        int retries = 0;
-        while (!sent && retries < PIPE_MAX_RETRIES) {
-            auto res = seg->addToSendQueue(buf, nbytes, 0, 0, 0,
-                                           &freeRawBuffer, buf);
-            if (!res.has_error()) {
-                sent = true;
-            } else if (res.error().code() == e2sar::E2SARErrorc::MemoryError) {
-                std::this_thread::sleep_for(std::chrono::microseconds(100));
-                retries++;
-            } else {
-                std::lock_guard<std::mutex> lock(cout_mutex);
-                std::cerr << "[Pipe " << file_idx << "] Send error: "
-                          << res.error().message() << std::endl;
-                delete[] buf;
-                close(pipe_read_fd);
-                return false;
+        auto* batch = new SharedBatch{buf, nbytes, {copies}, limiter, counters};
+
+        // Queue the same buffer `copies` times. Event number 0 = let the Segmenter assign
+        // the next one: E2SAR applies an explicit number with userEventNum.exchange(n)
+        // followed by userEventNum++ as two separate steps, so explicit numbers from
+        // several reader threads can collide, and the reassembler keys batches on
+        // (eventNum, dataId). Each copy also gets its own LB tick and entropy, so the
+        // load balancer and the reassembler treat the copies as separate events, and
+        // the copies of one batch get consecutive event numbers.
+        for (uint32_t c = 0; c < copies; ++c) {
+            bool queued = false;
+            int  retries = 0;
+            std::string error;
+            while (!queued && retries < PIPE_MAX_RETRIES) {
+                auto res = seg->addToSendQueue(buf, nbytes, 0, 0, 0, &onCopySent, batch);
+                if (!res.has_error()) {
+                    queued = true;
+                } else if (res.error().code() == e2sar::E2SARErrorc::MemoryError) {
+                    std::this_thread::sleep_for(std::chrono::microseconds(100));
+                    retries++;
+                } else {
+                    error = "Send error: " + res.error().message();
+                    break;
+                }
             }
-        }
-        if (!sent) {
-            std::lock_guard<std::mutex> lock(cout_mutex);
-            std::cerr << "[Pipe " << file_idx << "] Failed to send after "
-                      << PIPE_MAX_RETRIES << " retries" << std::endl;
-            delete[] buf;
-            close(pipe_read_fd);
-            return false;
+            if (!queued) {
+                if (error.empty())
+                    error = "Failed to queue batch after " + std::to_string(PIPE_MAX_RETRIES)
+                            + " retries";
+                // Copies already queued keep their references and free the buffer when
+                // they are sent; drop the references of the copies that never made it.
+                releaseRefs(batch, copies - c);
+                return fail(error);
+            }
+            counters->copies_queued.fetch_add(1);
         }
     }
     close(pipe_read_fd);
     return true;
 }
+
+// Prints one goodput line every `interval_s` seconds while sending, then a final line
+// when stop() is called (after segmenter->stopThreads(), so every callback has run).
+// Goodput counts payload bytes of completed sends only (no LB/RE/UDP/IP headers).
+class SendReporter {
+public:
+    SendReporter(const SendCounters& counters, const InflightLimiter& limiter,
+                 const e2sar::Segmenter& seg, double interval_s)
+        : counters_(counters), limiter_(limiter), seg_(seg), interval_s_(interval_s),
+          start_(std::chrono::steady_clock::now()), last_t_(start_) {
+        if (interval_s_ > 0)
+            thread_ = std::thread([this] { run(); });
+    }
+    ~SendReporter() { stop(); }
+
+    void stop() {
+        {
+            std::lock_guard<std::mutex> lk(m_);
+            if (stopped_) return;
+            stopped_ = true;
+        }
+        cv_.notify_all();
+        if (thread_.joinable()) thread_.join();
+        report(true);
+    }
+
+private:
+    void run() {
+        std::unique_lock<std::mutex> lk(m_);
+        const auto period = std::chrono::duration<double>(interval_s_);
+        while (!cv_.wait_for(lk, period, [this] { return stopped_; })) {
+            lk.unlock();
+            report(false);
+            lk.lock();
+        }
+    }
+
+    void report(bool final_line) {
+        const auto now     = std::chrono::steady_clock::now();
+        const uint64_t cps = counters_.copies_sent.load();
+        const uint64_t bs  = counters_.bytes_sent.load();
+        const double total_s = std::chrono::duration<double>(now - start_).count();
+        const double dt      = std::chrono::duration<double>(now - last_t_).count();
+        const double avg_gbps  = total_s > 0 ? bs * 8.0 / total_s / 1e9 : 0.0;
+        const double last_gbps = dt > 0 ? (bs - last_bytes_) * 8.0 / dt / 1e9 : 0.0;
+
+        std::ostringstream o;
+        o << std::fixed << std::setprecision(1) << "[Send] " << total_s << " s"
+          << " | batches sent " << cps << " (+" << (cps - last_copies_) << ")"
+          << " | " << bs / (1024.0 * 1024.0) << " MB"
+          << std::setprecision(2);
+        if (final_line)
+            o << " | goodput " << avg_gbps << " Gbps avg (final)";
+        else
+            o << " | goodput " << last_gbps << " Gbps (last "
+              << std::setprecision(1) << dt << " s), "
+              << std::setprecision(2) << avg_gbps << " Gbps avg";
+        o << " | in flight " << limiter_.current() << "/" << limiter_.limit()
+          << " | errors " << seg_.getSendStats().errCnt;
+        {
+            std::lock_guard<std::mutex> lock(cout_mutex);
+            std::cout << o.str() << std::endl;
+        }
+        last_t_      = now;
+        last_bytes_  = bs;
+        last_copies_ = cps;
+    }
+
+    const SendCounters&    counters_;
+    const InflightLimiter& limiter_;
+    const e2sar::Segmenter& seg_;
+    const double           interval_s_;
+    const std::chrono::steady_clock::time_point start_;
+    std::chrono::steady_clock::time_point last_t_;
+    uint64_t               last_bytes_{0};
+    uint64_t               last_copies_{0};
+    bool                   stopped_{false};
+    std::mutex             m_;
+    std::condition_variable cv_;
+    std::thread            thread_;
+};
 
 // Select E2SAR send-side optimizations. sendmmsg (one syscall per event instead of
 // one per frame) is the default; if this E2SAR build lacks it, warn and fall back to
@@ -211,6 +378,11 @@ static std::string selectedOptimizationsString() {
     }
     return out;
 }
+
+// Size of the Segmenter's send queue (E2SAR's default, set explicitly). With the in-flight
+// limit at most max_inflight x repeat copies are queued at once, and parseArgs() keeps
+// that product at or below this size so addToSendQueue() never finds the queue full.
+static constexpr uint32_t SEND_QUEUE_SIZE = 2047;
 
 // Initialize and start E2SAR Segmenter
 std::unique_ptr<e2sar::Segmenter> initializeSegmenter(
@@ -263,6 +435,7 @@ std::unique_ptr<e2sar::Segmenter> initializeSegmenter(
     sflags.useCP = withCP;
     sflags.numSendSockets = num_send_sockets;
     sflags.rateGbps = rateGbps;
+    sflags.eventQueueSize = SEND_QUEUE_SIZE;
 
     auto segmenter = std::make_unique<e2sar::Segmenter>(uri, data_id, event_src_id, sflags);
 
@@ -524,8 +697,17 @@ CommandLineArgs parseArgs(int argc, char* argv[]) {
         ("rate", po::value<float>(&args.rateGbps)->default_value(1.0),
          "send rate in Gbps (defaults to 1.0, negative value means no limit)")
         ("numsocks", po::value<uint32_t>(&args.num_send_sockets)->default_value(4),
-         "number of send sockets/threads in the Segmenter (default: max(4, N) where N "
-         "is the --repeat or --parallel value; max 128)")
+         "number of send sockets/threads in the Segmenter (default: max(4, P x N) where "
+         "P is the number of files read at a time and N the --repeat value; max 128)")
+        ("max-inflight", po::value<uint32_t>(&args.max_inflight)->default_value(0),
+         "max batches queued for sending and not yet sent; readers wait when it is "
+         "reached (default: max(4, 2 x P, 2 x ceil(numsocks / N)), capped so that "
+         "max-inflight x N <= 2047)")
+        ("report-interval", po::value<double>(&args.report_interval_s)->default_value(5.0),
+         "seconds between goodput lines while sending (default: 5; 0 = final line only)")
+        ("dry-run", po::bool_switch(&args.dry_run)->default_value(false),
+         "print the effective sender settings (files at a time, copies, send sockets, "
+         "in-flight limit) and exit without reading or sending")
         ("no-sendmmsg", po::bool_switch()->default_value(false),
          "don't use the sendmmsg send optimization (used by default when available)")
         ("novalidate,v", po::bool_switch()->default_value(false),
@@ -533,12 +715,11 @@ CommandLineArgs parseArgs(int argc, char* argv[]) {
         ("dir", po::value<std::string>(&args.dir_path),
          "Directory of *.root files to process (mutually exclusive with positional files)")
         ("parallel", po::value<uint32_t>(&args.parallel_streams)->default_value(4),
-         "Max concurrent file streams when sending one copy of the data (default: 4; "
-         "mutually exclusive with --repeat)")
+         "Number of files read at a time when sending (default: 4, or 1 with --repeat)")
         ("repeat", po::value<uint32_t>(&args.repeat)->default_value(1),
-         "Send N copies of the data: each file is sent N times concurrently through the "
-         "same Segmenter, so event numbers stay unique under one data ID (default: 1; "
-         "requires --send; mutually exclusive with --parallel)")
+         "Send N copies of the data: each file is read once and every batch is sent N "
+         "times through the same Segmenter, so event numbers stay unique under one data "
+         "ID (default: 1; requires --send; can be combined with --parallel)")
         ("send-ip", po::value<std::string>(&args.send_ip),
          "IP address for sender to register (optional; auto-detected if omitted)");
 
@@ -555,8 +736,8 @@ CommandLineArgs parseArgs(int argc, char* argv[]) {
 
         if (vm.count("help")) {
             std::cout << "Usage:\n"
-                      << "  Sender (files): " << argv[0] << " --toy|--gluex --tree <tree_name> --send --uri <ejfat_uri> [--parallel N | --repeat N] [OPTIONS] <file1.root> ...\n"
-                      << "  Sender (dir):   " << argv[0] << " --toy|--gluex --tree <tree_name> --send --uri <ejfat_uri> --dir <dir> [--parallel N | --repeat N] [OPTIONS]\n"
+                      << "  Sender (files): " << argv[0] << " --toy|--gluex --tree <tree_name> --send --uri <ejfat_uri> [--parallel P] [--repeat N] [OPTIONS] <file1.root> ...\n"
+                      << "  Sender (dir):   " << argv[0] << " --toy|--gluex --tree <tree_name> --send --uri <ejfat_uri> --dir <dir> [--parallel P] [--repeat N] [OPTIONS]\n"
                       << "  Receiver:       " << argv[0] << " --recv --uri <ejfat_uri> [--recv-ip <ip>] [OPTIONS]\n\n"
                       << desc << "\n"
                       << "Examples:\n"
@@ -565,6 +746,7 @@ CommandLineArgs parseArgs(int argc, char* argv[]) {
                       << "  Send (toy):        " << argv[0] << " --toy  -t dalitz_root_tree --send -u ejfat://... --bufsize-mb 5 file.root\n"
                       << "  Send (dir):        " << argv[0] << " --toy  -t dalitz_root_tree --send -u ejfat://... --dir data/ --parallel 8\n"
                       << "  Send 3 copies:     " << argv[0] << " --gluex -t myTree          --send -u ejfat://... --dir data/ --repeat 3\n"
+                      << "  3 copies, 2 files at a time: " << argv[0] << " --gluex -t myTree --send -u ejfat://... --dir data/ --repeat 3 --parallel 2\n"
                       << "  Send (gluex):      " << argv[0] << " --gluex -t myTree          --send -u ejfat://... --bufsize-mb 5 file.root\n"
                       << "  Send (jumbo):      " << argv[0] << " --toy  -t dalitz_root_tree --send -u ejfat://... --mtu 9000 file.root\n"
                       << "  Receive:           " << argv[0] << " --recv -u ejfat://... --recv-ip 127.0.0.1 -o output_{:06d}.dat\n";
@@ -585,16 +767,22 @@ CommandLineArgs parseArgs(int argc, char* argv[]) {
         if (args.repeat == 0)
             throw std::runtime_error("--repeat must be greater than 0");
 
-        // --repeat applies only to sending. --parallel's binary default is 4, so the
-        // conflict check looks at whether it was given explicitly.
+        // --repeat applies only to sending.
         const bool repeat_given   = !vm["repeat"].defaulted();
         const bool parallel_given = !vm["parallel"].defaulted();
         if (repeat_given && args.recv_data)
             throw std::runtime_error("--repeat is not valid with --recv");
         if (repeat_given && !args.send_data)
             throw std::runtime_error("--repeat requires --send");
-        if (repeat_given && parallel_given)
-            throw std::runtime_error("--repeat and --parallel are mutually exclusive");
+        if (args.repeat > SEND_QUEUE_SIZE)
+            throw std::runtime_error("--repeat must not exceed "
+                                     + std::to_string(SEND_QUEUE_SIZE));
+        if (!vm["max-inflight"].defaulted() && args.max_inflight == 0)
+            throw std::runtime_error("--max-inflight must be greater than 0");
+        if (args.report_interval_s < 0)
+            throw std::runtime_error("--report-interval must not be negative");
+        if (args.dry_run && !args.send_data)
+            throw std::runtime_error("--dry-run requires --send");
 
         if (!args.dir_path.empty()) {
             namespace fs = std::filesystem;
@@ -608,26 +796,25 @@ CommandLineArgs parseArgs(int argc, char* argv[]) {
                       << " .root file(s) in " << args.dir_path << std::endl;
         }
 
-        // --repeat N: expand to f0 x N, f1 x N, ... and run N streams at a time, so
-        // each round sends N concurrent copies of the same file (page-cache friendly,
-        // near-equal stream durations). The existing rounds loop needs no changes.
-        // An explicit --repeat 1 means one copy, one file at a time (not the
-        // --parallel default of 4), so it is a true baseline for --repeat scaling.
-        if (repeat_given) {
-            std::vector<std::string> expanded;
-            expanded.reserve(args.file_paths.size() * args.repeat);
-            for (const auto& f : args.file_paths)
-                for (uint32_t r = 0; r < args.repeat; ++r)
-                    expanded.push_back(f);
-            args.file_paths.swap(expanded);
-            args.parallel_streams = args.repeat;
-        }
+        // --repeat N: each file is read once and the parent sends every batch N times
+        // (parentReaderLoop). Without --parallel, --repeat reads one file at a time
+        // (not the --parallel default of 4), so --repeat 1 is a true single-copy
+        // baseline and --repeat N keeps one reader core busy.
+        if (repeat_given && !parallel_given)
+            args.parallel_streams = 1;
 
-        // Send thread pool size: unless --numsocks is explicit, scale it with the number
-        // of concurrent streams (floor of 4 keeps the old default for small N).
-        if (vm["numsocks"].defaulted())
-            args.num_send_sockets = std::max<uint32_t>(4,
-                repeat_given ? args.repeat : args.parallel_streams);
+        // Files actually read at a time: --parallel, capped by the number of files.
+        const uint64_t eff_parallel = args.file_paths.empty()
+            ? args.parallel_streams
+            : std::min<uint64_t>(args.parallel_streams, args.file_paths.size());
+
+        // Send thread pool size: unless --numsocks is explicit, scale it with the send
+        // load, P files at a time x N copies (floor of 4 keeps the old default).
+        if (vm["numsocks"].defaulted()) {
+            const uint64_t load = eff_parallel * args.repeat;
+            args.num_send_sockets = static_cast<uint32_t>(
+                std::min<uint64_t>(std::max<uint64_t>(4, load), UINT32_MAX));
+        }
         if (args.num_send_sockets == 0)
             throw std::runtime_error("--numsocks must be greater than 0");
         if (args.num_send_sockets > MAX_SEND_SOCKETS) {
@@ -637,6 +824,22 @@ CommandLineArgs parseArgs(int argc, char* argv[]) {
             std::cerr << "Warning: clamping send sockets from " << args.num_send_sockets
                       << " to the E2SAR limit of " << MAX_SEND_SOCKETS << std::endl;
             args.num_send_sockets = MAX_SEND_SOCKETS;
+        }
+
+        // In-flight limit (batches queued to E2SAR and not yet sent): one queued copy
+        // plus a spare per send thread, and at least two batches per reader. At most
+        // max_inflight x repeat copies sit in the Segmenter's send queue, so keep that
+        // within SEND_QUEUE_SIZE.
+        const uint32_t inflight_cap = std::max<uint32_t>(1, SEND_QUEUE_SIZE / args.repeat);
+        if (vm["max-inflight"].defaulted()) {
+            const uint32_t per_sock = 2 * ((args.num_send_sockets + args.repeat - 1) / args.repeat);
+            const uint64_t want = std::max<uint64_t>({4, 2 * eff_parallel, per_sock});
+            args.max_inflight = static_cast<uint32_t>(std::min<uint64_t>(want, inflight_cap));
+        } else if (args.max_inflight > inflight_cap) {
+            throw std::runtime_error("--max-inflight x --repeat must not exceed "
+                                     + std::to_string(SEND_QUEUE_SIZE)
+                                     + " (the E2SAR send queue size); use --max-inflight <= "
+                                     + std::to_string(inflight_cap));
         }
 
         if (!args.recv_data) {
@@ -726,13 +929,23 @@ int main(int argc, char* argv[]) {
         int success_count = 0;
         int failure_count = 0;
 
-        global_buffer_id = 0;
-
         if (args.send_data) {
             const size_t total_files = args.file_paths.size();
             const size_t N = std::min((size_t)args.parallel_streams, total_files);
             std::cout << "\nProcessing " << total_files << " file(s), "
-                      << N << " at a time..." << std::endl;
+                      << N << " at a time, each batch sent " << args.repeat
+                      << " time(s)..." << std::endl;
+            std::cout << "In-flight limit: " << args.max_inflight << " batches ("
+                      << args.max_inflight * args.bufsize_mb << " MB)" << std::endl;
+            if (args.dry_run) {
+                std::cout << "Send sockets: " << args.num_send_sockets << std::endl;
+                return 0;
+            }
+
+            // Declared before the Segmenter so they outlive it: its destructor drains the
+            // send queue, and the callbacks of those sends use the counters and limiter.
+            SendCounters    counters;
+            InflightLimiter limiter(args.max_inflight);
 
             selectSendOptimizations(args.use_sendmmsg);
 
@@ -753,6 +966,7 @@ int main(int argc, char* argv[]) {
                       << segmenter->getMaxPldLen() << " bytes" << std::endl;
 
             auto send_start_ = boost::chrono::high_resolution_clock::now();
+            SendReporter reporter(counters, limiter, *segmenter, args.report_interval_s);
 
             for (size_t batch_start = 0; batch_start < total_files; ) {
                 const size_t batch_end = std::min(batch_start + N, total_files);
@@ -770,7 +984,16 @@ int main(int argc, char* argv[]) {
                         return 1;
                     }
 
-                    pid_t pid = fork();
+                    // Hold cout_mutex across fork(). The goodput reporter thread takes it to
+                    // print; if it held it at the moment of fork(), the child would inherit a
+                    // locked mutex (with no thread left to unlock it) and hang on its first
+                    // thread_print(). Holding it here gives the child an unlocked copy, since
+                    // the lock_guard unlocks it in both processes.
+                    pid_t pid;
+                    {
+                        std::lock_guard<std::mutex> fork_lock(cout_mutex);
+                        pid = fork();
+                    }
                     if (pid < 0) {
                         std::cerr << "fork() failed: " << strerror(errno) << std::endl;
                         return 1;
@@ -805,7 +1028,8 @@ int main(int argc, char* argv[]) {
                 std::vector<std::future<bool>> reader_futures;
                 for (size_t k = 0; k < pipe_read_fds.size(); ++k) {
                     reader_futures.push_back(std::async(std::launch::async,
-                        parentReaderLoop, pipe_read_fds[k], segmenter.get(), batch_start + k));
+                        parentReaderLoop, pipe_read_fds[k], segmenter.get(), batch_start + k,
+                        args.repeat, &limiter, &counters));
                 }
 
                 std::cout << "Waiting for reader threads..." << std::endl;
@@ -829,20 +1053,32 @@ int main(int argc, char* argv[]) {
                 batch_start = batch_end;
             }
 
+            // Blocks until the send queue is drained and every send callback has run.
             segmenter->stopThreads();
 
             auto send_end_ = boost::chrono::high_resolution_clock::now();
             auto elapsed_usec_ = boost::chrono::duration_cast<boost::chrono::microseconds>(
                                      send_end_ - send_start_);
+            reporter.stop();
 
+            const uint64_t queued     = counters.copies_queued.load();
+            const uint64_t sent       = counters.copies_sent.load();
+            const uint64_t bytes_sent = counters.bytes_sent.load();
             auto send_stats = segmenter->getSendStats();
             std::cout << "\n========== E2SAR Final Statistics ==========" << std::endl;
             std::cout << "Total UDP packets sent: " << send_stats.msgCnt << std::endl;
             std::cout << "Send errors: "               << send_stats.errCnt << std::endl;
-            std::cout << "Total batches submitted: "   << global_buffer_id.load() << std::endl;
+            std::cout << "Total batches submitted: "   << queued << std::endl;
+            std::cout << "Total batches sent: "        << sent << std::endl;
+            std::cout << "Total payload sent (MB): "   << bytes_sent / (1024.0 * 1024.0) << std::endl;
+            std::cout << "Goodput (Gbps): "
+                      << bytes_sent * 8.0 / (elapsed_usec_.count() * 1000.0) << std::endl;
             std::cout << "Estimated effective throughput (Gbps): "
                       << (static_cast<double>(send_stats.msgCnt) * segmenter->getMaxPldLen() * 8.0)
                          / (elapsed_usec_.count() * 1000.0) << std::endl;
+            if (sent != queued)
+                std::cerr << "WARNING: " << queued << " batches submitted but " << sent
+                          << " sent" << std::endl;
             if (send_stats.errCnt > 0) {
                 std::cerr << "WARNING: Errors occurred during sending (last errno "
                           << send_stats.lastErrno << ": " << strerror(send_stats.lastErrno)
