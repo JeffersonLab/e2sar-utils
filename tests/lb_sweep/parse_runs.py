@@ -41,18 +41,27 @@ COLUMNS = [
     # receiver host samples
     "rcv_rx_gbps", "rcv_rx_kpps", "rcv_cpu_cores", "rcv_proc_cores", "rcv_max_thread_pct",
     "rcv_rx_drop", "rcv_udp_rcvbuferr", "rcv_udp_inerr", "rcv_udp_noports",
+    # loss attribution: host_drops = receiver RcvbufErrors + InErrors + rx_drop + sender
+    # SndbufErrors + tx_drop; with no host drops, lost batches are attributed to the path.
+    "host_drops", "path_loss_batches",
     # flags
     "worker_left_registered", "limit_hint",
 ]
 
-TABLE_COLUMNS = [
+TABLE_COLUMNS = [  # noqa
     "run_id", "parallel", "repeat", "numsocks", "send_sockets", "bufsize_mb", "rate", "recv_threads",
     "goodput_steady_gbps", "delivered_gbps", "loss_frac", "snd_tx_gbps", "rcv_rx_gbps",
     "snd_cpu_cores", "snd_reader_cores", "inflight_at_limit_frac", "rcv_max_thread_pct",
-    "rcv_udp_rcvbuferr", "limit_hint", "status",
+    "rcv_udp_rcvbuferr", "host_drops", "path_loss_batches", "limit_hint", "status",
 ]
 
 FLOAT = r"([-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?)"
+
+# Loss threshold for status "ok" (fraction of batches). 0.02% since 2026-12-03: at 12-24 Gbps
+# about 1 packet in 10^7 is lost on the ESnet/LB path (partial batches, no drop counter rising
+# on either host), which alone reaches ~0.011% at 24 Gbps. Receiver health is judged by its
+# own drop counters (RcvbufErrors, InErrors, rx_drop, Enqueue loss); see path_loss_batches.
+LOSS_THRESHOLD = 2e-4
 
 
 def read_text(path):
@@ -266,7 +275,7 @@ def limit_hint(m):
         hints.append("receiver-consumer")
     # Receive-thread CPU% is not used: E2SAR's receive loop busy-polls (select() timeout is
     # not reset), so its threads sit near 100% at any rate. See the spec's findings.
-    if loss is not None and loss > 1e-4 and not hints:
+    if loss is not None and loss > LOSS_THRESHOLD and not hints:
         hints.append("path-loss")
     if (m.get("send_errors") or 0) > 0 or (m.get("snd_udp_sndbuferr") or 0) > 0:
         hints.append("sender-socket-errors")
@@ -316,11 +325,20 @@ def parse_run(run_dir):
         m["rcv_proc_cores"] = rt["parent_cores"] + rt["child_cores"]
         m["rcv_max_thread_pct"] = rt["max_thread_pct"]
 
+    drops = [m.get(k) for k in ("rcv_udp_rcvbuferr", "rcv_rx_drop", "snd_udp_sndbuferr", "snd_tx_drop")]
+    if all(d is not None for d in drops):
+        # InErrors already includes RcvbufErrors, so count it only beyond that.
+        extra_inerr = max(0, (m.get("rcv_udp_inerr") or 0) - (m.get("rcv_udp_rcvbuferr") or 0))
+        m["host_drops"] = sum(drops) + extra_inerr + (m.get("reas_enqueue_loss") or 0)
+        lost = (sent - received) if (sent is not None and received is not None) else None
+        if lost is not None:
+            m["path_loss_batches"] = lost if m["host_drops"] == 0 else 0
+
     if os.path.exists(os.path.join(run_dir, "failure.txt")) or params.get("sender_rc", "0") != "0":
         m["status"] = "failed"
     elif not receiver_final or sent is None:
         m["status"] = "incomplete"
-    elif (m.get("loss_frac") or 0) > 1e-4 or (m.get("dataid_mismatches") or 0) > 0:
+    elif (m.get("loss_frac") or 0) > LOSS_THRESHOLD or (m.get("dataid_mismatches") or 0) > 0:
         m["status"] = "loss"
     else:
         m["status"] = "ok"
