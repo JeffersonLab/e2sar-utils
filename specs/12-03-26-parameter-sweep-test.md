@@ -550,6 +550,42 @@ Rates in Gbps. There was no loss and no buffer error anywhere (one stray `Rcvbuf
   The 100 GbE NIC was at 3.7%.
 - `in flight` stayed low (70–100% of samples at ≤ 1): reading limits the sender, not sending.
 
+### Scheduling fix (0.1.3a15, commit d3ecf86)
+
+The rounds of `--parallel` are replaced by a work queue: up to P files are in progress, and the
+next file starts as soon as any reader finishes. Loopback tests passed (6 configurations,
+including 5 files at P=2 and 7 files at P=3). Phase 3 is rerun with 0.1.3a15 as `p3b-P*` to
+measure the gain against `p3-P*`.
+
+### Phase 3b results (2026-12-03, 0.1.3a15 work queue)
+
+Same setup as phase 3 (N=1, unlimited, T=4 with 64 MB + recvmmsg). File counts were sized
+for the modelled rates (10, 22, 44, 104, 192 files; about 45 s each).
+
+| P | Before (`p3`, rounds) | After (`p3b`, work queue) | Gain | Model (queue) | Loss | Sender CPU before → after (cores) |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | 0.38 | 0.38 | — | 0.36 | 0 | 2.3 → 2.3 |
+| 2 | 0.53 | **0.74** | +40% | 0.68 | 0 | 2.9 → 3.3 |
+| 4 | 0.94 | **1.47** | +56% | 1.35 | 0 | 4.0 → 5.4 |
+| 8 | 1.62 | **2.90** | +79% | 2.73 | 0 | 6.4 → 9.7 |
+| 16 | 3.67 | **5.64** | +54% | 5.41 | 0 | 11.7 → 17.9 |
+
+Rates are steady goodput in Gbps. There was no loss and no `RcvbufErrors` in any run.
+
+- **The fix delivers the modelled gain:** measured rates are within about 5–10% of the
+  work-queue model, and slightly above it (the model's 0.36 Gbps per reader is conservative).
+- **Readers now stay busy:** at P=8, 98 reader processes ran, each at 96–97% CPU (median);
+  before, it was about P/2.
+- **Remaining gap from P × 0.36:**
+  - The sampled busy-reader cores at P=8/16 are 4.7/9.1, short of 8/16.
+  - The cause is short-lived readers on small files (median life 2.5 s, some under 1 s),
+    plus a few hundred ms of fork/ROOT-open overhead per file.
+  - The overhead matters less on bigger files.
+- **Scaling is now about 0.35 Gbps per busy reader, linear through P=16.** The sender used 17.9
+  of 128 cores at 5.6 Gbps. The 100 GbE NIC was at 5.6%. `in flight` was ≤ 1 for 72–100% of
+  samples, so reading is still the limit, not sending.
+- **The receiver kept up with no loss at 5.64 Gbps** (T=4, 64 MB buffers).
+
 ## Results
 
 (To be filled in during T4.)
