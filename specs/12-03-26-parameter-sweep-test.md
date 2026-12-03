@@ -617,6 +617,28 @@ Rates in Gbps.
 - **Next:** extend the fan-out to N=64 (and 128) to find where the send side or receiver gives
   out. Phase 5 then varies send threads at that knee.
 
+**N=64 (`p4-N64`): the receiver gives out first.**
+
+| N | Send sockets | Sent | Received | Loss | Steady goodput | Sender tx | Receiver rx (pkts/s) | Receiver `RcvbufErrors` | Sender CPU (parent / reader) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 64 | 64 | 131,072 | 130,272 | **0.61%** | **24.42** | 24.9 | 24.8 (336k, peak 356k) | 49,078 (18 of 33 s) | 11.6 (7.7 / 0.64) |
+
+- **The sender is still read-limited and healthy at 24.4 Gbps.** Goodput = 64 × 0.38, `in flight`
+  ≤ 1 throughout, and there were no `Send errors`, `SndbufErrors` or `tx_drop`. 7.7 parent cores
+  carried 24.9 Gbps (about 3.2 Gbps per core). The send side still hasn't saturated: N_knee is
+  above 64 for the sender alone.
+- **The receiver is the limit at about 24–25 Gbps / 340–350k pkts/s with T=4:**
+  - Drops came in bursts, in 18 of 33 seconds, up to 10k/s. All 728 lost batches arrived
+    partially (median 60 of about 115 fragments).
+  - The 4 receive threads ran at about 23% user / 76% sys each. They are saturated (kernel time
+    dominates), unlike the about 30/68 split at low rates, where they only spin.
+  - Each thread carries about 85–90k pkts/s, which matches the 3 MB-buffer phase-2 ceiling
+    per thread. The 64 MB buffer helps only with bursts, not the sustained rate.
+- This hits the escalation rule (loss > 0.01% at a rate the sender can produce). Per the
+  user's instruction, the sweep **stopped here for a decision**. N=128 was not run. The levers
+  are T=8 (more receive threads and ports on login26: 4 of the 32-core cap are in use), or
+  Slurm receivers.
+
 ## Results
 
 (To be filled in during T4.)
