@@ -350,6 +350,79 @@ Example (20 Gbps over 2 feeds):
     --parallel 1 --repeat 27 --eventsize 1
 ```
 
+#### Three GlueX corpora (2017, 2018 fall, 2018 spring)
+
+The three data corpora on ejfat-fs, each sent under its own data ID:
+
+| Feed | Directory | Files | Size on disk | Event data per pass (est.) |
+| --- | --- | --- | --- | --- |
+| `-f /nvme/haidis/gluex/eta3pi_trees/data2017:1` | data2017 | 350 | 148 GB | about 67 GB |
+| `-f /nvme/haidis/gluex/eta3pi_trees/data2018F:2` | data2018F | 427 | 242 GB | about 109 GB |
+| `-f /nvme/haidis/gluex/eta3pi_trees/data2018S:3` | data2018S | 548 | 331 GB | about 149 GB |
+
+**Option A, all three at once (`--at-once`).** Three `e2sar-root` processes send at the same
+time, so the total is three times the per-feed rate. The script applies the same `--parallel`
+and `--repeat` to every feed.
+
+```bash
+./start-gluex-multidata-sender.sh --lbid 2 --at-once \
+    -f /nvme/haidis/gluex/eta3pi_trees/data2017:1 \
+    -f /nvme/haidis/gluex/eta3pi_trees/data2018F:2 \
+    -f /nvme/haidis/gluex/eta3pi_trees/data2018S:3 \
+    --parallel 1 --repeat <N>
+```
+
+| Target | `--parallel` | `--repeat` | Per feed | Total, all 3 running | Average over a pass | Loss expected |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 Gbps | 1 | 1 | 0.38 | 1.1 | 0.8 | none |
+| 5 Gbps | 1 | 5 | 1.9 | 5.7 | 4.1 | none |
+| 10 Gbps | 1 | 9 | 3.4 | 10.1 | 7.3 | none expected |
+| 15 Gbps | 1 | 13 | 4.9 | 14.8 | 10.7 | none expected |
+| 20 Gbps | 1 | 18 | 6.8 | 20.5 | 14.9 | ⚠️ near the 0.02% threshold |
+| 30 Gbps | 1 | 27 | 10.0 | 30.1 | 21.8 | ⚠️ **expect loss**, roughly 0.05–0.3% of batches |
+| 40 Gbps | 1 | 36 | 13.3 | 39.9 | 28.9 | ⚠️ **expect loss**, roughly 0.3–1% of batches |
+
+> ⚠️ **The total rate drops during each pass.** The corpora differ in size, so with one reader
+> per feed a pass of data2017 takes about 23 minutes, data2018F about 38, and data2018S about 52.
+> `--at-once` waits for all three before starting the next pass:
+> - 0–23 min: all three feeds run, at the full total rate.
+> - 23–38 min: two feeds (data2018F, data2018S), at two thirds of it.
+> - 38–52 min: data2018S alone, at one third.
+>
+> Averaged over a pass, the rate is about 73% of the full total ("Average over a pass" column).
+> Then the cycle repeats. The loss in the ⚠️ rows applies while all three feeds run.
+
+**Option B, one corpus at a time (`--sequential`).** One `e2sar-root` process at a time, so
+the rate stays at the full target while each corpus is sent, then moves to the next. Only one
+data ID is active at any moment.
+
+```bash
+./start-gluex-multidata-sender.sh --lbid 2 --sequential \
+    -f /nvme/haidis/gluex/eta3pi_trees/data2017:1 \
+    -f /nvme/haidis/gluex/eta3pi_trees/data2018F:2 \
+    -f /nvme/haidis/gluex/eta3pi_trees/data2018S:3 \
+    --parallel <P> --repeat <N>
+```
+
+| Target | `--parallel` | `--repeat` | Rate while sending | Time for all three corpora | Loss expected |
+| --- | --- | --- | --- | --- | --- |
+| 1 Gbps | 4 | 1 | about 1.5 | about 29 min | none |
+| 5 Gbps | 16 | 1 | about 5.6 | about 8 min | none |
+| 10 Gbps | 1 | 27 | about 10 | about 114 min | none expected |
+| 15 Gbps | 1 | 41 | about 15 | about 114 min | none expected |
+| 20 Gbps | 1 | 55 | about 20 | about 114 min | ⚠️ near the 0.02% threshold |
+| 30 Gbps | 1 | 84 | about 30 | about 114 min | ⚠️ **expect loss**, roughly 0.05–0.3% of batches |
+| 40 Gbps | 1 | 115 | about 40 | about 114 min | ⚠️ **expect loss**, roughly 0.3–1% of batches |
+
+> The rate stays at the target for the whole cycle, apart from brief gaps (a few seconds) when
+> one corpus finishes and the next `e2sar-root` starts. How long the cycle takes depends on how
+> fast the data is read, not on the copies. With `--parallel 1` it's about 114 minutes for all
+> three corpora; reading more files at once (`--parallel 16`) shortens it to about 8 minutes,
+> but each copy then costs more CPU.
+
+Both options: these rates are extrapolated from the measured single-process runs. Three
+`e2sar-root` processes running together (Option A) were not tested.
+
 Notes:
 - **Loss figures:**
   - The 0.02% threshold is the loss level accepted in this sweep.
