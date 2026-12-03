@@ -698,8 +698,13 @@ which include unrelated traffic and overstated the loss at 12–24 Gbps (0.003�
   drops) is also relevant.
   - **Against #207:** the receiver got *fewer* datagrams than were sent, by exactly the fragments
     missing from the lost batches, and no lost batch reported 118 or more fragments.
-  - **Against #203:** `SndbufErrors` stayed at 0, and the sending NIC's transmit count matches
-    E2SAR's count.
+  - **Against #203** (the user's preferred explanation), using the issue's own test:
+    - Δ`SndbufErrors` is 0 in every run, and 0 since boot (48 days).
+    - E2SAR's sent count ≈ Δ`OutDatagrams`, and NIC `tx_packets` matches.
+    - qdisc `dropped 0`; NIC `tx_queue_dropped`, `tx_discards_phy` and `tx_errors_phy` are 0.
+    - ejfat-fs **received** no pause frames (`rx_pause_ctrl_phy 0`), so the issue's trigger
+      (a paused link) didn't occur. It did **send** 6,569 pause frames since boot, but that's
+      inbound congestion, not sampled per run.
   - **Not excluded:** ejfat-fs's NIC shows link-level pause frames since boot (not sampled per
     run), and the receiver's Slingshot NIC counters weren't read.
   - Analysis in `docs/sending-rate-sweep-report.md` section 1.4.1, with a follow-up plan (rerun
