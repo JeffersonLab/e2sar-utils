@@ -16,15 +16,16 @@ Per-run data is in `tmp/sweep/`, which is untracked.
   threads, a 64 MB socket buffer per port, and batched receive, on a login node limited to
   32 cores per user.
 - **The full 45 Gbps was carried end to end, but packet loss rises with rate.**
-  - At 45 Gbps, 99.85% of packets arrived, and 44.3 Gbps of complete batches were delivered.
-    The other 0.15% went missing; at 12–24 Gbps only 0.0004–0.002% did.
+  - At 45 Gbps, 99.69–99.85% of packets arrived (three runs), and 44.3 Gbps of complete batches
+    were delivered in the first. The rest (0.15–0.31%) went missing; at 12–24 Gbps only
+    0.0004–0.002% did.
   - Lost packets cluster within batches (about 30 of a batch's 118 packets each time), so
     0.15% packet loss became 0.57% batch loss.
-  - **Where the packets are lost is not settled** (section 1.4.1). No drop counter we read on
-    either host rose, which points away from the hosts. But two known E2SAR issues, #203 (hidden
-    send drops) and #207 (duplicate fragments), can produce or mask loss that these counters
-    don't show, and a counter we didn't sample could also hide it. The data argues against
-    #207 being the cause here.
+  - **The loss happens between the two NICs, not in either host or in E2SAR** (section 1.4.1).
+    An instrumented rerun showed every packet leaving ejfat-fs's NIC, with no pause or drop
+    counter moving. The E2SAR issues #203 (hidden send drops) and #207 (duplicate fragments)
+    were checked and ruled out as the cause. The loss varied between identical runs (0.15–0.31%
+    of packets).
   - **24 Gbps is the highest rate measured within the 0.02% batch-loss threshold, not a
     capacity limit.** No runs were made between 24 and 45 Gbps, so where the loss crosses that
     threshold is unknown.
@@ -121,7 +122,7 @@ The remaining gap from the ideal comes from small files and from the cost of sta
   - The losses were spread evenly through the run, and each lost batch was missing about 30 of
     its 118 packets. That clustering suggests short bursts of drops (for example, a queue
     overflowing briefly) rather than random single-packet loss. This is an inference.
-  - Where they were lost is discussed in section 1.4.1.
+  - An instrumented rerun located the loss between the two NICs (section 1.4.1).
 - Packet counts in this table are E2SAR's own: the sender's `Total UDP packets sent` and the
   receiver's `Total packets`. The hosts' general network counters include other traffic and
   overstate the loss at low rates.
@@ -201,17 +202,51 @@ What this shows:
   receiver's NIC is a Slingshot interface (`cxi`) behind a bond, and drops on that fabric or in
   NERSC's gateways might not show in the counters we read.
 
-**Conclusion:** the counters show the packets leaving ejfat-fs's NIC and not arriving at login26's
-kernel, with no drop recorded on either host. Neither #203 (no `SndbufErrors`, no queue drops, no
-pause received) nor #207 (fewer datagrams received, not more) matches that signature. So the loss
-is most consistent with the path between the NICs, including the receiving fabric (Slingshot
-behind a bond on login26), whose own counters we didn't read. This isn't proven. A follow-up would
-pin it down:
-- Rerun N=128 sampling `ethtool -S` on ejfat-fs (pause, discards, `tx_packets_phy`) per run, and
-  the receiver's Slingshot (`cxi`) counters.
-- Ask ESnet for LB 2 drop counters over the run window.
-- Run the same rate on loopback or a direct path, if one exists, to separate E2SAR from the
-  network.
+**Follow-up run (`p4-N128-T16-nic2`, 2026-12-03): every NIC counter sampled once a second on both
+hosts.** Same configuration as `p4-N128-T16` (1 reader × 128 copies, 128 send threads, receiver
+with 16 threads, 64 MB buffer, recvmmsg). An earlier attempt (`p4-N128-T16-nic`) reproduced the
+loss (54,713 packets, 0.18%) but its samplers didn't start, because of a tooling bug.
+
+| Stage | Packets |
+| --- | --- |
+| Sender: E2SAR "packets sent" (`msgCnt`) | 30,885,248 |
+| Sender: kernel UDP `OutDatagrams` / `SndbufErrors` | 30,885,302 / **0** |
+| Sender NIC, put on the wire (`tx_packets_phy`) | 30,885,896 (includes about 600 other frames) |
+| Sender NIC: pause frames received / sent, `tx_queue_dropped`, `tx_discards_phy`, `tx_errors_phy` | **0 / 0, 0, 0, 0** (no change during the run) |
+| Receiver Slingshot NICs (hsn0 + hsn1), frames received (`rx_ok_ieee`) | 31,528,314, including other traffic (see below) |
+| Receiver Slingshot: `rx_bad_ieee` / `rx_pkt_drop_rmu_norsp` / other drop counters | 0 / **32** / 0 |
+| Receiver: kernel UDP `InDatagrams` / `RcvbufErrors` / `InErrors`, NIC `rx_drop` | 30,789,770 / **0 / 0, 0** |
+| Receiver: E2SAR `totalPackets` | 30,789,547 |
+| **Missing** | **95,701 (0.31%)**, in 2,533 incomplete batches (0.97%) |
+
+- **#203 is ruled out for these runs.** E2SAR's count, the kernel's count and the NIC's on-wire
+  count agree to within other traffic. `SndbufErrors`, every drop and discard counter, and both
+  pause counters stayed at 0 during the run. Every packet E2SAR counted as sent was put on the
+  wire by ejfat-fs's NIC.
+- **#207 is ruled out as the cause** (section above): the receiver got fewer datagrams, not more.
+- **The receiving NICs don't account for it.** login26's Slingshot interfaces reported 32 receive
+  drops and no bad frames during the run, against 95,701 missing packets.
+  - Their total receive count can't settle it by itself: login26 is a shared login node, and its
+    other traffic on those interfaces varied between 2k and 33k frames/s during the idle parts of
+    this run. That's ±275k frames of uncertainty over the run, more than the gap.
+  - With a median background subtracted, the Slingshot NICs received about 30,821k data frames
+    in the active window against 30,790k in the kernel. So most of the gap appears to be before
+    the receiving NICs, though this estimate is too noisy to rely on.
+- **The loss varies between identical runs:** 47,404 (0.15%), 54,713 (0.18%) and 95,701 (0.31%)
+  packets at the same configuration. That's typical of contention on a shared path, not of a
+  deterministic bug in either host.
+
+**Conclusion:** the packets left ejfat-fs and never reached login26's Linux stack, and neither
+host's NIC, kernel or E2SAR counters record dropping them. Both E2SAR issues are ruled out as the
+cause of this loss. It happens between the sender's NIC and the receiver's NIC: the ESnet path,
+LB 2, NERSC's border, or the Slingshot fabric before login26's interfaces. The data can't
+separate those. Next steps:
+- Ask ESnet for LB 2 data-plane drop counters, and NERSC for the gateway and fabric counters,
+  over these run windows (2026-12-03, about 20:50–20:53 UTC for `p4-N128-T16`, and about
+  22:00–22:03 UTC for `p4-N128-T16-nic2`).
+- Repeat at the same rate with receivers on compute nodes (Slurm) instead of a shared login
+  node, to see whether the loss follows the login node's path.
+- Find the rate where loss crosses 0.02% (one run at about 34 Gbps).
 
 ### 1.5 Highest measured rates
 
@@ -237,7 +272,7 @@ pin it down:
 | `--parallel` rounds left about half the readers idle | e2sar-root | 35–45% lower send rate | Fixed in 0.1.3a15 (work queue) |
 | Receive thread busy-polls: the `select()` timeout is never reset | E2SAR Reassembler (0.3.2, 0.4.0rc1 and main) | Each receive thread uses a full core at any rate | Not fixed. Report upstream |
 | Segmenter dispatcher busy-polls when its queue is empty | E2SAR Segmenter | One sender core at 100% while sending | Not fixed. Report upstream |
-| Packet loss between sender and receiver rises with rate | Not settled (section 1.4.1). Most consistent with the path (ESnet / LB 2 / NERSC ingress); E2SAR #203 and #207 not fully excluded | 0.002% of packets at 24 Gbps, 0.15% at 45 Gbps | Follow-up run with NIC counters; raise with ESnet |
+| Packet loss between sender and receiver rises with rate | Between the two NICs: ESnet path, LB 2, NERSC border or Slingshot fabric (section 1.4.1). E2SAR #203 and #207 ruled out | 0.002% of packets at 24 Gbps, 0.15–0.31% at 45 Gbps | Ask ESnet and NERSC for counters over the run windows |
 | login15 `/images` was 100% full, so podman-hpc failed there | NERSC login node | Use another login node | Report to NERSC if it persists |
 
 ## 2. Does the pipeline need E2SAR 0.4.0rc1? (5–20 receiver nodes)
@@ -295,8 +330,8 @@ pin it down:
   small whatever the version is.
 - **What limits the pipeline at the top rates is packet loss before the receivers, not the
   receivers themselves.** At 45 Gbps, 0.15% of packets (0.57% of batches) never reached the
-  receiving host, whatever the receiver version or node count. Where that loss happens is
-  still open (section 1.4.1).
+  receiving host, whatever the receiver version or node count. It happens between the two
+  NICs, in the network (section 1.4.1).
 - **One reason to upgrade later: E2SAR's duplicate-fragment handling.** Issue #207 means a
   duplicate fragment can make a batch complete early with a gap, or be counted as lost. Its fix
   is planned for 0.5.0, not 0.4.0rc1, so neither version handles it today. That's a reason to

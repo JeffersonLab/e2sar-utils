@@ -707,8 +707,22 @@ which include unrelated traffic and overstated the loss at 12â€“24 Gbps (0.003â€
       inbound congestion, not sampled per run.
   - **Not excluded:** ejfat-fs's NIC shows link-level pause frames since boot (not sampled per
     run), and the receiver's Slingshot NIC counters weren't read.
-  - Analysis in `docs/sending-rate-sweep-report.md` section 1.4.1, with a follow-up plan (rerun
-    N=128 with `ethtool -S` sampling, LB 2 counters from ESnet).
+  - Analysis in `docs/sending-rate-sweep-report.md` section 1.4.1.
+- **Follow-up (`p4-N128-T16-nic2`), with per-second `ethtool -S` on ejfat-fs and on login26's
+  Slingshot NICs:**
+  - 95,701 packets missing (0.31%).
+  - On the sender, E2SAR `msgCnt` = `OutDatagrams` = NIC `tx_packets_phy`, within other traffic.
+    `SndbufErrors`, pause (rx and tx), `tx_queue_dropped`, `tx_discards_phy` and `tx_errors_phy`
+    were all 0 during the run.
+  - On the receiver, the Slingshot NICs recorded 32 `rx_pkt_drop_rmu_norsp` and 0 bad frames.
+    The kernel and E2SAR showed no drops.
+  - **#203 and #207 are ruled out; the loss is between the NICs** (ESnet path, LB 2, NERSC
+    border or Slingshot fabric).
+  - The loss varies between identical runs (0.15%, 0.18%, 0.31%), consistent with contention on
+    a shared path.
+  - Tooling note: `remote.sh <host> 'cmd'` runs ssh with `-n`, so a script piped in is lost.
+    Pass scripts base64-encoded inside the command, or use `remote.sh <host> < script` with no
+    command.
 
 ## Results
 

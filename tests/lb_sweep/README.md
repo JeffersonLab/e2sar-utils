@@ -11,6 +11,7 @@ Everything is driven over ssh from a workstation.
 | `run_point.sh` | workstation | Runs one sweep point: receiver up and registered, samplers, sender, drain, receiver stop (SIGINT, so it deregisters), collect, parse |
 | `sample_host.sh` | both hosts (copied over by `run_point.sh`) | Every 1 s: CPU (total and per CPU), NIC bytes/packets/drops, UDP counters, and per-thread CPU of `e2sar-root` processes, read from `/proc` |
 | `remote.sh` | workstation | Runs a command (or a stdin script, or `--uri` with `EJFAT_URI` exported) on `sender` or `recv`, under bash, with the ssh options and jump host from `sweep.conf` |
+| `nic_sampler.sh` | either host (copy over) | Every 1 s, all `ethtool -S` counters of the given interfaces (NIC pause, drop and discard counters; Slingshot `rx_ok_ieee`/`rx_pkt_drop_*`). Used to locate packet loss (report section 1.4.1) |
 | `parse_runs.py` | workstation | Run directory → one row of `results.csv` (goodput, loss, CPU, NIC, UDP errors, a bottleneck hint); also prints markdown tables |
 | `sweep.conf.example` | — | Template for `sweep.conf` (hosts, LB URI file, image, paths, interfaces) |
 
