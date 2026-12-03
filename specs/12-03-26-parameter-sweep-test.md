@@ -1,0 +1,343 @@
+# Parameter sweep: maximum sending rate (ejfat-fs → LB → Perlmutter login node)
+
+Date: 2026-12-03
+Status: **approved 2026-12-03** (decisions below). Tooling T1–T3 done in `tests/lb_sweep/`,
+tested against stubbed hosts. Waiting for host access to start T4.
+
+## Goal
+
+Find the `e2sar-root` sender settings that deliver the most GlueX data per second from one sender
+host, **ejfat-fs**, through the EJFAT load balancer to a receiver, without losing batches. For
+every limit we hit, find out which part is the bottleneck: reading ROOT files, the Segmenter send
+pool, the sender NIC or CPU, the WAN/LB path, or the receiver.
+
+The receiver starts as a single `e2sar-root --recv --nosave` process on one **Perlmutter login
+node** (no Slurm). If the sweep shows that one receiver can't keep up (see "Escalation to Slurm"),
+stop and switch to Slurm receivers before measuring further.
+
+## Setup
+
+| Role | Host | Software | Notes |
+| --- | --- | --- | --- |
+| Sender | ejfat-fs (SSH) | `podman`, image `docker.io/ibaldin/e2sar-utils:0.1.3a13` | GlueX 2017 corpus at `/nvme/haidis/gluex/eta3pi_trees/data2017` (`DATAVOL` in `scripts/start-gluex-sender.sh`) |
+| Receiver | one Perlmutter login node (SSH) | `podman-hpc`, same image | Pinned to one node for the whole sweep (login15 to start): ssh to `perlmutter.nersc.gov`, then hop to `loginNN` inside NERSC (see "Reaching a pinned login node"); logs under `$SCRATCH/e2sar-sweep/` (not `/tmp`) |
+| Load balancer | ESnet EJFAT LB | URI as in `scripts/start-gluex-sender.sh` | **LB 2 (testing)**; ours alone during the sweep |
+| Driver | this laptop | bash + ssh, python3 for parsing | Runs each sweep point, collects logs into `tmp/sweep/<date>/` (untracked) |
+
+The LB URI (it contains the instance token) is passed to the tools through an `EJFAT_URI`
+environment variable read from a local untracked file. It is never written into committed files
+or logs.
+
+### Reaching a pinned login node (checked 2026-12-03)
+
+- **Can't connect directly:** `loginNN.chn.perlmutter.nersc.gov` resolves to an internal
+  address (login15 = 128.55.64.24), and ssh to it from outside NERSC hangs.
+- **Front-end addresses aren't fixed:** each of the 15 `perlmutter.nersc.gov` addresses
+  (128.55.126.0–14) lands on a different login node on each connection.
+- **What works:** ssh to `perlmutter.nersc.gov`, then `-W loginNN:22` to the node's internal
+  name. Inside NERSC, login-node-to-login-node ssh needs no extra keys. The connection uses
+  `~/.ssh/nersc` with `IdentitiesOnly`, and `HostKeyAlias=loginNN.chn.perlmutter.nersc.gov`
+  keeps one known_hosts entry for the node. With ControlMaster, the jump happens once per run.
+  Four connections in a row all reached login15. In `sweep.conf` this is `RECV_HOST`,
+  `RECV_SSH_OPTS` and `RECV_PROXY`.
+- **login15 (read-only peek):** 244 CPUs, `net.core.rmem_max` = `wmem_max` = 2147483647 (far
+  above the 3 MB E2SAR needs, so the planned blocker doesn't apply), `podman-hpc` at
+  `/usr/bin/podman-hpc`, `$SCRATCH` = `/pscratch/sd/b/<user>`.
+
+### What `e2sar-root` 0.1.3a13 gives us to measure
+
+- **Sender:**
+  - `[Send]` lines every `--report-interval` s: interval goodput, average goodput,
+    `in flight k/K` and the send error count.
+  - Final statistics: `Total batches submitted/sent`, `Total payload sent (MB)`,
+    `Goodput (Gbps)`, `Estimated effective throughput`, `Send errors` and the last errno.
+  - Banner: send sockets, optimizations, in-flight limit.
+  - Child lines: `Batches read`.
+- **Receiver:**
+  - Progress line every 5 s: cumulative `Batches received`, `Total MB`, `DataID mismatches`.
+  - On SIGINT: `Batches received`, `Average rate`, and the Reassembler counters
+    (`Total packets`, `Batch success`, `Batch loss`, `Enqueue loss`, `Data errors`), plus the
+    lost-batch list with the number of fragments received for each.
+  - The receiver deregisters from the LB on SIGINT. Every receiver stop must use SIGINT.
+
+## Parameters
+
+| Parameter | Side | Values swept | Fixed at otherwise |
+| --- | --- | --- | --- |
+| `--parallel P` (files read at a time) | sender | 1, 2, 4, 8, 16 (≤ cores − 2) | from phase results |
+| `--repeat N` (copies of each batch) | sender | 1, 2, 4, 8, 16, 32 | from phase results |
+| `--numsocks S` (send threads) | sender | 4, 8, 16, 32, 64 | default `max(4, P × N)` |
+| `--bufsize-mb B` (batch size) | sender | 1, 2, 5, 10 | 1 (as in the start scripts) |
+| `--rate R` (Gbps) | sender | unlimited, plus ramps in phase 2 | unlimited (`-1`) |
+| sendmmsg | sender | on, off (`--no-sendmmsg`) | on |
+| `--max-inflight K` | sender | default, 2 × default | default |
+| `--recv-threads T` | receiver | 1, 2, 4, 8 (16 if needed) | best from phase 2 |
+| `--mtu` | sender | — | 9000 |
+| `--event-timeout` | receiver | raised only if partial-fragment loss appears | 500 ms |
+| `--dataid` | both | — | 1 |
+
+A full factorial grid (~1,600 points) isn't practical. The sweep goes in phases: each phase varies
+one or two parameters around the best result of the previous phase. A phase stops early when the
+goodput gain from one step to the next is under 10% twice in a row.
+
+## Measurement procedure (one sweep point)
+
+`tests/lb_sweep/run_point.sh` (task T2) runs one point (usage in `tests/lb_sweep/README.md`):
+
+1. **Clean state.** No `e2sar-*` containers or start-script loops on either host
+   (`/tmp/e2sar-loop-running-*` and `/tmp/e2sar-multi-loop-running-*` absent on ejfat-fs).
+   `lbadm --status` shows no registered workers. Record the load average on both hosts.
+2. **Counters before.** Snapshot `/proc/net/snmp` (UDP line) on both hosts.
+3. **Start the receiver** on the login node:
+   `podman-hpc run --rm -d --network=host --stop-signal=SIGINT --stop-timeout=15 --name e2sar-sweep-recv <image> e2sar-root --recv -u $EJFAT_URI --withcp --dataid D --nosave --recv-threads T [--recv-ip IP]`,
+   with its log saved to the run directory.
+4. **Wait until it's ready.** The log shows `Reassembler started successfully`, `lbadm --status`
+   lists the worker, and then wait another 3 s (about 2 LB epochs).
+5. **Start the samplers** (`tests/lb_sweep/sample_host.sh`, 1 s) on both hosts. They record CPU
+   (total and per CPU), NIC bytes, packets and drops, UDP counters, and per-thread CPU of every
+   `e2sar-root` process. All of it comes from `/proc`. The reader children are separate
+   processes, so their CPU can be told apart from the parent's send threads.
+6. **Run the sender** on ejfat-fs in the foreground:
+   `podman run --rm --network=host -v $DATAVOL:/data:ro <image> e2sar-root --gluex -s -t myTree -u $EJFAT_URI --withcp --mtu 9000 --dataid D --rate R --bufsize-mb B --parallel P --repeat N [--numsocks S] [--max-inflight K] [--no-sendmmsg] --report-interval 2 <file list>`.
+7. **Drain.** After the sender exits, poll the receiver log until `Batches received` stops
+   changing for 10 s, or reaches the sender's `Total batches sent`.
+8. **Stop the receiver** with `podman-hpc stop e2sar-sweep-recv` (SIGINT), so it prints its final
+   statistics. Check with `lbadm --status` that it deregistered.
+9. **Collect.** Stop the samplers, snapshot the UDP counters again, and copy all logs to
+   `tmp/sweep/<date>/<run-id>/`. Record the parameters in `params.env`.
+10. **Parse.** `tests/lb_sweep/parse_runs.py` (task T3) appends one row to `results.csv`.
+
+**Run size:** each run reads a fixed, sorted list of the first F files from the corpus. F is a
+multiple of P, so every round is full. F is chosen so the run lasts 60–180 s at the expected rate
+G: F ≈ (G × 120 s ÷ 8) ÷ (M × N), where M is the event data per file in GB (measured in phase 0;
+0.277 GB for `030735`). Example: G = 4 Gbps, N = 4, M = 0.3 → F ≈ 50 files. For rate-limited
+runs, aim for about 90 s.
+
+### Metrics per run (`results.csv` columns)
+
+| Metric | How it's computed |
+| --- | --- |
+| Sender steady goodput (Gbps) | Median of the `[Send]` interval goodput values, excluding the first and last two intervals (ramp-up and drain) |
+| Sender average goodput (Gbps) | Final `Goodput (Gbps)` |
+| Batches sent / received | Sender `Total batches sent`; receiver final `Batches received` |
+| Loss | 1 − received ÷ sent, plus `Batch loss`, `Enqueue loss`, and the lost-batch list (fragments received) |
+| Delivered goodput (Gbps) | Steady sender goodput × received ÷ sent |
+| Sender CPU | Busy cores (from `/proc/stat`), split into the e2sar-root parent (send and pipe-reader threads) vs reader children (per-thread `/proc/<pid>/task/*/stat`) |
+| Sender NIC tx (Gbps) | Interface byte delta per second, median over the steady window |
+| In flight | Share of `[Send]` lines with `in flight` = K (send-bound) vs ≤ 1 (read-bound) |
+| Receiver CPU | Busy cores, the receiver process's cores, and the busiest thread's % (per-thread `/proc` sampling) |
+| Receiver NIC rx (Gbps) | Same as the sender, on the receiver interface |
+| UDP errors | Deltas of `RcvbufErrors` and `InErrors` (receiver) and `SndbufErrors` (sender) |
+| Data ID mismatches | Receiver final count. Must be 0, otherwise other traffic is on the LB |
+
+### Reading the results: bottleneck signals
+
+| Signal | Likely limit | Next knob |
+| --- | --- | --- |
+| `in flight` near 0, reader children at ~100% CPU each | Reading ROOT files | Raise P (or N, which costs no reads) |
+| `in flight` pinned at K, send threads busy, cores left | Send pool | Raise S |
+| `in flight` pinned at K, all sender cores busy | Sender CPU | Lower P, use N for more copies; try sendmmsg on/off |
+| Sender NIC tx ≈ link speed | Sender NIC | Done on the send side |
+| `Send errors` > 0 or `SndbufErrors` rising | Sender socket buffers or NIC queue | Lower S or rate; check `wmem_max` |
+| Receiver `RcvbufErrors` rising, a receive thread at 100% | Receive threads | Raise T |
+| `Enqueue loss` > 0 | Receiver's single consume loop in `e2sar-root` | Single-receiver limit (see escalation) |
+| `Batch loss` with most fragments received, no receiver UDP errors | Loss in the WAN or LB path | Rate-limit; note it as a path limit |
+| Receiver rx rate flat while sender goodput rises | Receiver node or its NIC | Escalation |
+
+## Phases
+
+### Phase 0: Pre-flight (no traffic)
+
+- [ ] **ejfat-fs:**
+  - Hardware: `hostname`, `lscpu` (cores, NUMA), `free -g`, `uptime`.
+  - Network: the interface toward the LB data address (`ip route get <LB data IP>`), its MTU
+    (must be 9000), and its link speed (`/sys/class/net/<if>/speed`).
+  - `sysctl net.core.wmem_max` must be ≥ 3145728.
+  - Image: `podman pull docker.io/ibaldin/e2sar-utils:0.1.3a13`.
+  - Corpus: file count and total size in the data directory, plus the sorted file list.
+  - Tools: whether `sysstat` (`mpstat`, `sar`, `pidstat`) is there. The samplers don't need it.
+- [ ] **Login node:**
+  - Hardware: `hostname` (pin this node for every session), cores, memory.
+  - Per-user limits: the login node's per-user CPU and memory limits (cgroup
+    `cpu.max`/`memory.max` for the user slice, and NERSC's login-node policy).
+  - `sysctl net.core.rmem_max` must be ≥ 3145728. E2SAR 0.4 refuses to start below that.
+    `e2sar-root` has no option to lower the 3 MB receive buffer, and login-node sysctls can't
+    be changed, so if it is too low, **stop and report**.
+  - Network: the data-facing interface and IP, and its link speed.
+  - Image: `podman-hpc pull docker.io/ibaldin/e2sar-utils:0.1.3a13`.
+  - Create the working directory `$SCRATCH/e2sar-sweep/`.
+- [ ] **LB:** `lbadm --status` on the chosen LB. It must be valid, with no registered workers.
+  Note the registered senders.
+- [ ] **Read rate on ejfat-fs:** read-only `e2sar-root --gluex` on 2 files, cold and then warm.
+  This gives the per-reader rate on this host (the Mac gave about 1.0–1.16 Gbps). Also record the
+  event bytes per file (`Physics events read` × 152).
+- [ ] **Warm the page cache:** read the largest file set the sweep will use (`cat files >
+  /dev/null`), and check that it fits in free RAM. Otherwise runs will mix cold and warm reads.
+
+### Phase 1: End-to-end smoke test
+
+- [ ] P=1, N=1, B=1, T=1, `--rate 0.5`, 4 files. Pass: received = sent, `Batch loss` 0,
+  `Data ID mismatches` 0, the worker deregistered afterwards. This also checks the tooling.
+- [ ] The same with the rate unlimited: this is the single-reader baseline.
+
+### Phase 2: Receiver capacity (is one login node enough?)
+
+- [ ] **2a. Probe:** P=2, N=8, S default (16), B=1, unlimited rate, T=4. This gives an upper
+  estimate of the sender's rate, G_probe, and shows whether the receiver keeps up at that rate.
+- [ ] **2b. Rate ramp** for T ∈ {1, 4}: `--rate` 1, 1.5, 2, 3, 4.5, 7, 10, … up to G_probe
+  (steps of ×1.5). Stop after two consecutive steps with loss > 0.01%. R_rx(T) is the highest
+  rate with no loss.
+- [ ] **2c.** If R_rx(4) < G_probe: try T = 8 (and 16) at the first rate that lost data.
+- [ ] **Gate:** choose T* = the smallest T whose R_rx is at or above G_probe. If no T reaches
+  it and the signals point at the receiver, go to **Escalation to Slurm**.
+
+### Phase 3: Reader scaling
+
+- [ ] N=1, B=1, S default, unlimited rate, T=T*: P ∈ {1, 2, 4, 8, 16}, capped at cores − 2.
+  Expect goodput to grow linearly with P until the sender CPU or NIC runs out. Record Gbps per
+  reader core.
+
+### Phase 4: Copy fan-out
+
+- [ ] P=1, B=1, S default (`max(4, N)`), unlimited rate: N ∈ {1, 2, 4, 8, 16, 32}. This measures
+  the wire rate the sender can reach without extra reading. Mark N_knee, where goodput stops
+  growing.
+
+### Phase 5: Send threads
+
+- [ ] P=1, N ∈ {N_knee, 2 × N_knee}: S ∈ {4, 8, 16, 32, 64}. This shows whether the default
+  `max(4, P × N)` is too low or too high. It sets the S rule for phase 6.
+
+### Phase 6: Combined grid
+
+- [ ] P ∈ {1, 2, 4} × N ∈ {2, 4, 8, 16}, with S from phase 5. That is 12 runs. Skip any point
+  whose expected rate is clearly above the NIC rate or R_rx(T*).
+
+### Phase 7: Batch size
+
+- [ ] Best config from phase 6, B ∈ {1, 2, 5, 10} MB. A larger B means fewer events per second
+  and less overhead per event, but each lost fragment loses a larger batch. Watch `Batch loss`.
+
+### Phase 8: Toggles
+
+- [ ] At the best config: `--no-sendmmsg`, and `--max-inflight` at 2 × default (only if
+  `in flight` stays at K).
+
+### Phase 9: Confirmation
+
+- [ ] The best config 3 times (report the mean and spread), plus one 10-minute run for
+  stability.
+- [ ] One run through `scripts/start-gluex-sender.sh` (or the multidata script) with the matching
+  options, to check that the production script reaches the same rate. Stop it after one pass
+  with its stop file.
+
+**Estimated run count and time:** about 65 runs (phase 2 ≈ 20, phases 3–6 ≈ 33, the rest ≈ 12)
+at about 3 min each, including receiver start and stop: 3–4 hours of traffic. Phases 0–2 can be a
+separate session, so the escalation decision comes before the long sender sweep.
+
+## The sweet spot: how it's chosen
+
+1. Keep the runs with **delivered loss ≤ 0.01%** during the sweep, and **0 lost batches** in
+   the phase 9 confirmation runs.
+2. Among those, the maximum delivered goodput is G_max.
+3. The **sweet spot** is the config within 5% of G_max that uses the fewest sender cores
+   (then the least memory, then the lowest P × N). Report it with its Gbps per sender core
+   and the limit that stops it going higher.
+4. Recommended start-script settings (`--parallel`, `--repeat`, `--numsocks`, `--eventsize`)
+   follow from it.
+
+## Escalation to Slurm (single receiver not enough)
+
+Stop the sender sweep and report when, at a rate the sender can produce:
+
+- loss > 0.01% persists **and** raising T to 8 gains less than 10% R_rx, **or**
+- receiver `RcvbufErrors` or `Enqueue loss` grow while the receiver threads are at 100% CPU,
+  **or** the receiver hits its login-node per-user CPU or memory limit, **or**
+- receiver rx Gbps stays flat while the sender's goodput rises.
+
+Then propose a Slurm plan: several compute nodes, each running `e2sar-root --recv --nosave` with
+the same data ID, so the LB spreads the load across workers. Re-run phase 2 against it before
+continuing with phases 3–9.
+
+## Safety and stop conditions
+
+- Run only on the LB we agree on, and only while no one else is using it. If `DataID mismatches`
+  is above 0, or `lbadm --status` shows other workers, pause.
+- Always stop receivers with SIGINT (`podman-hpc stop` with `--stop-signal=SIGINT`), and check
+  they deregistered. A dead worker that stays registered keeps getting LB slots, and that shows
+  up as loss in later runs.
+- The login node is shared. Keep the receiver running only during a run, and stay within the
+  per-user limits. Abort a run if the node becomes unresponsive.
+- If a host is misconfigured (sysctl, MTU, missing tools), stop and report with the fix. Don't
+  work around it.
+- Abort the sweep if sender `Send errors` grow quickly, or the LB reservation fails.
+
+## Tasks
+
+### T1. Host sampler: `tests/lb_sweep/sample_host.sh`
+
+- [x] Every 1 s, from `/proc`:
+  - Host counters: total and per-CPU busy jiffies, interface bytes, packets and drops, and UDP
+    `InDatagrams`, `NoPorts`, `InErrors`, `OutDatagrams`, `RcvbufErrors`, `SndbufErrors`.
+  - Per-thread `utime`/`stime` of `e2sar-root` processes, optionally only those owned by one
+    uid (for the shared login node).
+  - Bash only, no `sysstat`. Stopped with SIGTERM.
+- [x] Tested in a Linux container (`ibaldin/e2sar-utils:0.1.3a13`), with a busy fake
+  `e2sar-root` parent and child plus UDP traffic. The per-thread rows tell the parent from the
+  child (`ppid`).
+
+### T2. Sweep point runner: `tests/lb_sweep/run_point.sh`
+
+- [x] The 10-step procedure. Options for every swept parameter, the file count, the run ID,
+  the phase label, the drain quiet time, `--dry-run`, and `--conf`. Hosts, image, paths and
+  interfaces come from `sweep.conf` (template: `sweep.conf.example`; git-ignored).
+- [x] The LB URI is read from a local file and passed to each remote command on stdin. The
+  containers get it with `-e EJFAT_URI`, so it never appears on a command line or in a log.
+- [x] One SSH ControlMaster connection per host for the whole run. The receiver connection jumps
+  through the Perlmutter round-robin to the pinned node (`RECV_PROXY`), so every command
+  reaches that node. Per-host extra ssh options come from `RECV_SSH_OPTS` and
+  `SENDER_SSH_OPTS`.
+- [x] The receiver log is captured with `podman-hpc logs -f` into `$SCRATCH`, because `--rm`
+  deletes the container's log when it exits.
+- [x] On any failure or Ctrl+C: stop the receiver with SIGINT, kill the samplers, remove the
+  sender container, and write `failure.txt`. The runner refuses to start if an `e2sar`
+  container, a start-script loop, or a registered LB worker is already present.
+- [x] Tested with stub `ssh`/`podman`/`podman-hpc` that simulate both hosts:
+  - a normal run
+  - refusal when a worker is already registered
+  - a sender that fails (corpus too small): the receiver is still stopped and deregistered
+  - refusal when the run directory exists
+  - bad arguments
+  - no token in any log or remote command line
+
+### T3. Parser: `tests/lb_sweep/parse_runs.py`
+
+- [x] Run directory → one `results.csv` row:
+  - All the metrics above, from the logs and the samples.
+  - `status` (`ok`/`loss`/`incomplete`/`failed`).
+  - `limit_hint`, a mechanical reading of the bottleneck table.
+- [x] `--append` (re-parsing replaces a run's row), `--show` and `--table` (markdown, per
+  phase).
+
+### T4. Execute
+
+- [ ] Phases 0–2. Report: per-reader rate on ejfat-fs, G_probe, R_rx(T), T*, and the
+  escalation decision.
+- [ ] Phases 3–9 (if no escalation). Record the results tables and the sweet spot here.
+- [ ] Update `scripts/README.md` and the start-script defaults with the recommended settings, if
+  they change (needs a follow-up approval).
+
+## Decisions (user, 2026-12-03)
+
+1. **LB:** LB 2 (testing), ours alone for the sweep window.
+2. **Data ID:** 1.
+3. **Loss threshold:** ≤ 0.01% during the sweep, 0 lost batches in the confirmation runs.
+4. **NERSC working directory:** `$SCRATCH/e2sar-sweep/`.
+5. **ejfat-fs:** not shared during the sweep. Corpus: `/nvme/haidis/gluex/eta3pi_trees/data2017`.
+6. **Traffic volume:** running near the NIC line rate on the ESnet path is OK. Approaching the line
+   rate is the stretch goal.
+7. **Tooling:** commit it under `tests/lb_sweep/`.
+
+## Results
+
+(To be filled in during T4.)
