@@ -168,21 +168,47 @@ What this shows:
     batches that completed early with a gap would be counted as delivered. Detecting that needs
     the per-batch content checks or the `duplicateDiscards` statistic proposed in #207.
 - **[#203](https://github.com/JeffersonLab/E2SAR/issues/203), hidden send drops.** E2SAR doesn't
-  set `IP_RECVERR`, so a datagram dropped in the sending host's device queue (`ENOBUFS`) is
-  still counted as sent.
-  - **Evidence against it here:** the kernel counts such drops in `SndbufErrors`, which stayed at
-    0, and the sending NIC's transmit counter matches E2SAR's count.
-  - **A caveat:** ejfat-fs's NIC has sent link-level pause frames since boot
-    (`tx_global_pause` 6,569), and its receive side has discards. Neither was sampled per run,
-    so congestion at the sender's link during these runs can't be ruled out.
+  set `IP_RECVERR`, so a datagram dropped in the sending host's device queue (`ENOBUFS`) is still
+  counted as sent. The user considers this the more likely explanation. Applying the issue's own
+  test (sending host, per run):
+
+  | Run | E2SAR "packets sent" | Δ`OutDatagrams` + Δ`SndbufErrors` | Δ`SndbufErrors` | Shortfall at receiver |
+  | --- | --- | --- | --- | --- |
+  | 12 Gbps (N=32) | 7,721,312 | 7,721,378 + 0 | 0 | 29 |
+  | 24 Gbps (N=64, T=8) | 15,442,624 | 15,442,681 + 0 | 0 | 372 |
+  | 45 Gbps (N=128, T=16) | 30,885,248 | 30,885,305 + 0 | 0 | 47,404 |
+
+  (`OutDatagrams` is host-wide; the extra 56–66 are other UDP on the host.)
+
+  - The test's signature is a shortfall at the receiver matched by Δ`SndbufErrors`. Here
+    `SndbufErrors` is **0 for every run, and 0 since the host booted 48 days ago**, while the
+    receiver is short by 47,404.
+  - The packets also left the host: NIC `tx_packets` (30,885,611 over the run) matches E2SAR's
+    count, and since boot the qdisc reports `dropped 0` and the NIC `tx_queue_dropped 0`,
+    `tx_discards_phy 0`, `tx_errors_phy 0`.
+  - **So these runs did not hit #203 in the form the issue describes:** no datagram was dropped
+    in the sender's device queue. The trigger the issue names, link pause from a receiver that
+    can't keep up, didn't happen. ejfat-fs's NIC has **received** no pause frames since boot
+    (`rx_pause_ctrl_phy 0`), so nothing downstream asked it to stop.
+  - **What #203 still means for this report:** E2SAR's sent count can't detect such drops, so this
+    conclusion rests on the kernel and NIC counters, not on E2SAR's own statistics. On a sender
+    that does get paused (for example, several senders on one host, or a slower first-hop link),
+    #203 would hide loss exactly like this.
+  - **A caveat:** ejfat-fs's NIC has **sent** 6,569 pause frames since boot (`tx_pause_ctrl_phy`),
+    meaning its own receive side was congested at some point. That's inbound traffic, doesn't stop
+    its transmissions, and wasn't sampled per run.
 - **Network path (ESnet, LB 2 FPGA, NERSC ingress).** It fits all the counters above. But the
   receiver's NIC is a Slingshot interface (`cxi`) behind a bond, and drops on that fabric or in
   NERSC's gateways might not show in the counters we read.
 
-**Conclusion:** the missing packets are most consistent with loss between the hosts. That
-isn't proven, and the E2SAR issues above can't be fully excluded. A follow-up would pin it down:
-- Rerun N=128 while sampling `ethtool -S` on ejfat-fs (pause, discards, out-of-buffer) and
-  the receiver's Slingshot counters.
+**Conclusion:** the counters show the packets leaving ejfat-fs's NIC and not arriving at login26's
+kernel, with no drop recorded on either host. Neither #203 (no `SndbufErrors`, no queue drops, no
+pause received) nor #207 (fewer datagrams received, not more) matches that signature. So the loss
+is most consistent with the path between the NICs, including the receiving fabric (Slingshot
+behind a bond on login26), whose own counters we didn't read. This isn't proven. A follow-up would
+pin it down:
+- Rerun N=128 sampling `ethtool -S` on ejfat-fs (pause, discards, `tx_packets_phy`) per run, and
+  the receiver's Slingshot (`cxi`) counters.
 - Ask ESnet for LB 2 drop counters over the run window.
 - Run the same rate on loopback or a direct path, if one exists, to separate E2SAR from the
   network.
