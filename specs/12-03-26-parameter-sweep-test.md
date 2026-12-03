@@ -410,6 +410,55 @@ when you compare sender CPU between runs; it doesn't grow with load.
   headers and the 1 s window edges.)
 - The sender sampler didn't run in the smoke run (noexec `/tmp`). Fixed before the baseline.
 
+### Phase 2 (2026-12-03): receiver capacity
+
+All runs: P=2, N=8 (16 send sockets, K=4), B=1 MB, MTU 9000, data ID 1, LB 2 → login26.
+
+| Run | Rate cap | T | Sent | Received | Loss | Steady goodput | Receiver rx | Receiver pkts/s | Receiver `RcvbufErrors` |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `p2a-probe-P2N8-T4` | none | 4 | 26,912 | 24,293 | **9.7%** | 4.35 | 4.52 (median), 6.5 (peak) | 85.5k peak | 75,988 (every second) |
+| `p2b-T1-r1` | 1 | 1 | 12,888 | 12,888 | 0 | 1.00 | 1.07 | 15.9k | 0 |
+| `p2b-T1-r1.5` | 1.5 | 1 | 17,352 | 17,351 | 0.006% | 1.50 | 1.57 | 20.9k | 4 |
+| `p2b-T1-r2` | 2 | 1 | 23,368 | 23,368 | 0 | 2.00 | 2.08 | 27.5k | 0 |
+| `p2b-T1-r3` | 3 | 1 | 35,544 | 35,532 | **0.034%** | 3.00 | 3.08 | 43.7k | 277 |
+| `p2b-T1-r4.5` | 4.5 | 1 | 51,624 | 51,612 | **0.023%** | 3.91 | 4.48 | 57.3k | 469 |
+| `p2b-T4-r1` | 1 | 4 | 12,888 | 12,888 | 0 | 1.00 | 1.07 | 16.5k | 0 |
+| `p2b-T4-r1.5` | 1.5 | 4 | 17,352 | 17,351 | 0.006% | 1.50 | 1.57 | 22.9k | 0 |
+| `p2b-T4-r2` | 2 | 4 | 23,368 | 23,368 | 0 | 2.00 | 2.08 | 30.3k | 0 |
+| `p2b-T4-r3` | 3 | 4 | 35,544 | 35,544 | 0 | 3.00 | 3.07 | 43.6k | 0 |
+| `p2b-T4-r4.5` | 4.5 | 4 | 51,624 | 51,624 | **0** | 4.01 | 4.51 | 57.9k | 0 |
+| `p2c-probe-P2N8-T8` | none | 8 | 26,912 | 26,554 | **1.3%** | 4.37 | 4.85 (median), 6.4 (peak) | 88.9k peak | 30 of 35 s had drops (max 1,161/s) |
+
+Rates in Gbps. Goodput counts payload only; receiver rx is NIC bytes, including headers.
+
+**Reading the results**
+- **R_rx(1) ≈ 2 Gbps** (no loss at 2; 0.03% at 3 and 4.5, all from socket-buffer
+  drops). **R_rx(4) ≥ 4.5 Gbps cap** (0 loss, 0 drops at a steady 4.5 Gbps wire rate).
+- The one 1.5 Gbps loss in each series (1 batch) had all 115–116 fragments
+  received, so it was a reassembly timing loss, not a drop. It's below the 0.01% threshold.
+- **The unlimited probes lose data because of bursts, not average rate.** With the cap,
+  the sender's 1 s wire rate is flat (4.53 median, 4.55 max Gbps), and 4 receive threads take
+  it with no drops. Without the cap, the sender bursts to 6.4–6.6 Gbps (about 85–89k packets/s)
+  for seconds at a time. That overruns the 3 MB per-socket receive buffers: drops occur in
+  every second at T=4 and in most seconds at T=8. The average rate is about the same
+  (4.3–4.4 Gbps). The bursts come from P=2 readers feeding 16 send threads with no pacing.
+  The phase-0 read rate (0.35 Gbps per reader × 2 × 8 copies ≈ 5.6 Gbps) matches the bursts.
+- **T=8 reduces the loss but doesn't remove it:** 9.7% → 1.3% at the same offered load.
+  E2SAR's receive threads busy-poll (see "receive thread spins"), and the 3 MB per-socket
+  buffers can't be enlarged from `e2sar-root`, so more threads are a weak lever. One
+  receiver on login26 is **not** limited by its CPU: about 4 cores for the receiver, and
+  the per-user cap is 32.
+- In capped runs, the goodput lines alternate between about 3.0 and 4.5 Gbps per 2 s interval.
+  The rate limiter paces per event, so these are reporting-window effects. The sender NIC
+  rate is steady.
+
+**Gate decision.** G_probe ≈ 4.4 Gbps average (6.5 Gbps bursts). R_rx(4) ≥ 4.5 Gbps when
+paced, but no T we tried absorbs the unpaced bursts. Under the escalation rule (T 4 → 8 gains
+some, but loss stays > 0.01% at a rate the sender can produce), this would **escalate to
+Slurm**. However, the loss comes from bursts into fixed 3 MB socket buffers while the CPU sits
+idle, which points at receiver settings rather than one node's capacity. See the decision
+request to the user below.
+
 ## Results
 
 (To be filled in during T4.)
