@@ -29,6 +29,7 @@
 #   --report-interval S  Pass --report-interval S to the sender (default: not passed -> 5)
 #   --no-sendmmsg      Pass --no-sendmmsg to the sender (A/B against the sendmmsg default)
 #   --nosave           Pass --nosave to receiver; verify by log instead of file count
+#   --recv-opts "..."  Extra options for the receiver, e.g. "--recv-bufsize-mb 6"
 #   --help             Show this help message
 #
 
@@ -50,6 +51,7 @@ MAX_INFLIGHT="" # empty = don't pass --max-inflight
 REPORT_INTERVAL="" # empty = don't pass --report-interval
 NO_SENDMMSG=false
 NOSAVE=false
+RECV_OPTS=""    # extra receiver options (word-split)
 SCHEMA=toy   # toy | gluex
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(dirname "$SCRIPT_DIR")"
@@ -71,7 +73,7 @@ YELLOW='\033[1;33m'
 NC='\033[0m' # No Color
 
 usage() {
-    head -33 "$0" | tail -30
+    head -34 "$0" | tail -31
     exit 0
 }
 
@@ -157,6 +159,10 @@ while [[ $# -gt 0 ]]; do
             NOSAVE=true
             shift
             ;;
+        --recv-opts)
+            RECV_OPTS="$2"
+            shift 2
+            ;;
         --parallel)
             PARALLEL="$2"
             shift 2
@@ -238,6 +244,7 @@ echo "  Max inflight: ${MAX_INFLIGHT:-(sender default)}"
 echo "  No sendmmsg: $NO_SENDMMSG"
 echo "  Data ID:     $DATAID"
 echo "  No-save:     $NOSAVE"
+echo "  Recv opts:   ${RECV_OPTS:-(none)}"
 echo "  Timeout:     $TIMEOUT seconds"
 echo "  Output dir:  $OUTPUT_DIR"
 echo ""
@@ -255,6 +262,7 @@ NOSAVE_ARG=""
     --dataid "$DATAID" \
     -o "event_{:08d}.dat" \
     $NOSAVE_ARG \
+    $RECV_OPTS \
     > "$RECV_LOG" 2>&1 &
 
 RECV_PID=$!

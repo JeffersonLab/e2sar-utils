@@ -459,6 +459,27 @@ Slurm**. However, the loss comes from bursts into fixed 3 MB socket buffers whil
 idle, which points at receiver settings rather than one node's capacity. See the decision
 request to the user below.
 
+### Phase 2d plan (user chose "fix the receiver first", 2026-12-03)
+
+`e2sar-root` 0.1.3a14 adds three receiver options:
+- `--recv-bufsize-mb N`: SO_RCVBUF per port, checked against `net.core.rmem_max` before
+  LB registration.
+- `--recvmmsg`: E2SAR batched receive.
+- `--recv-batch N`: packets per `recvmmsg` call.
+
+Phase 2d repeats the unpaced probe (P=2, N=8, 16 files, unlimited rate) on login26 with:
+
+| Run | T | `--recv-bufsize-mb` | `--recvmmsg` | Tests |
+| --- | --- | --- | --- | --- |
+| `p2d-T4-b64` | 4 | 64 | no | buffer alone |
+| `p2d-T4-b64-mm` | 4 | 64 | yes | buffer + batched receive |
+| `p2d-T4-b256-mm` | 4 | 256 | yes | larger buffer, only if `p2d-T4-b64-mm` still loses |
+| `p2d-T8-b64-mm` | 8 | 64 | yes | more threads, only if needed |
+
+Pass: loss ≤ 0.01% and no `RcvbufErrors` growth. If the buffer + recvmmsg runs pass, phase 2's
+gate becomes "one login node is enough", with those receiver options as the default for phases
+3–9 (via `RECV_EXTRA_OPTS` in `sweep.conf`). Otherwise, escalate to Slurm.
+
 ## Results
 
 (To be filled in during T4.)

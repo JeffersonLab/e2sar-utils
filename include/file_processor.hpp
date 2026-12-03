@@ -32,6 +32,9 @@ struct CommandLineArgs {
     std::string send_ip;
     uint16_t recv_port = 19522;
     size_t recv_threads = 1;
+    size_t recv_bufsize_mb = 3;        // SO_RCVBUF per receive socket (--recv-bufsize-mb)
+    bool use_recvmmsg = false;         // E2SAR recvmmsg receive optimization (--recvmmsg)
+    unsigned int recv_batch = 100;     // packets per recvmmsg call (--recv-batch)
     std::string output_pattern = "event_{:08d}.dat";
     int event_timeout_ms = 500;
     bool withCP;

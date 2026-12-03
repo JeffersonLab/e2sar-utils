@@ -29,7 +29,7 @@ RECV_PORT=19522
 SAVE_DIR=""
 EXTRA_ARGS=()
 CONTAINERPREFIX="e2sar-recv"
-E2SAR_ROOT_VER="0.1.3a12"   # same image as the sender scripts
+E2SAR_ROOT_VER="0.1.3a14"   # 0.1.3a14+: --recv-bufsize-mb, --recvmmsg (pass after --)
 EJFATURIS=('ejfats://a6fd0e1f4cf64948ba7d5d30e1b604c4@ejfat-lb.es.net:18048/lb/60?sync=192.188.29.6:19054&data=192.188.29.54&data=[2001:400:a300::54]'
         'ejfats://fb14841f350d45fda2b730233deff0a8@ejfat-lb.es.net:18008/lb/334?sync=192.188.29.6:19010&data=192.188.29.10&data=[2001:400:a300::10]')
 

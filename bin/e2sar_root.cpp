@@ -23,6 +23,7 @@
 #include <filesystem>
 #include <algorithm>
 #include <condition_variable>
+#include <fstream>
 #include <mutex>
 
 namespace po = boost::program_options;
@@ -368,6 +369,21 @@ void selectSendOptimizations(bool use_sendmmsg) {
     }
 }
 
+// Select E2SAR receive-side optimizations (--recvmmsg). Unlike sendmmsg this is opt-in, and
+// failing to get it is an error: the user asked for it explicitly. Must be called before
+// the Reassembler is created.
+bool selectRecvOptimizations(bool use_recvmmsg) {
+    if (!use_recvmmsg) return true;
+    std::vector<e2sar::Optimizations::Code> opts{e2sar::Optimizations::Code::recvmmsg};
+    auto res = e2sar::Optimizations::select(opts);
+    if (res.has_error()) {
+        std::cerr << "Error: unable to select recvmmsg optimization ("
+                  << res.error().message() << ")" << std::endl;
+        return false;
+    }
+    return true;
+}
+
 static std::string selectedOptimizationsString() {
     auto opts = e2sar::Optimizations::selectedAsStrings();
     if (opts.empty()) return "none";
@@ -463,7 +479,9 @@ std::unique_ptr<e2sar::Reassembler> initializeReassembler(
     size_t num_threads,
     int event_timeout_ms,
     bool withCP,
-    bool validateCert) {
+    bool validateCert,
+    size_t rcv_bufsize_mb,
+    unsigned int rcv_batch) {
 
     std::cout << "\nInitializing E2SAR Reassembler..." << std::endl;
 
@@ -481,6 +499,12 @@ std::unique_ptr<e2sar::Reassembler> initializeReassembler(
     rflags.useCP = withCP;
     rflags.eventTimeout_ms = event_timeout_ms;
     rflags.validateCert = validateCert;
+    // Per-socket receive buffer. E2SAR's default is 3 MB, which unpaced senders overrun:
+    // bursts of 85-90k packets/s filled it every second in the LB sweep (phase 2). The
+    // kernel caps SO_RCVBUF at net.core.rmem_max, and E2SAR refuses to open the socket if
+    // it gets less than it asked for, so check before registering with the LB.
+    rflags.rcvSocketBufSize = static_cast<int>(rcv_bufsize_mb * 1024 * 1024);
+    rflags.rcvIovecSize = rcv_batch;
 
     std::unique_ptr<e2sar::Reassembler> reassembler;
     try {
@@ -525,6 +549,11 @@ std::unique_ptr<e2sar::Reassembler> initializeReassembler(
 
     std::cout << "Reassembler started successfully" << std::endl;
     std::cout << "  Batch reassembly timeout: " << event_timeout_ms << " ms" << std::endl;
+    std::cout << "  Socket receive buffer: " << rcv_bufsize_mb << " MB" << std::endl;
+    std::cout << "  Optimizations: " << selectedOptimizationsString();
+    if (e2sar::Optimizations::isSelected(e2sar::Optimizations::Code::recvmmsg))
+        std::cout << " (" << rcv_batch << " packets per call)";
+    std::cout << std::endl;
     std::cout << "  Receive threads: " << num_threads << std::endl;
 
     return reassembler;
@@ -678,6 +707,13 @@ CommandLineArgs parseArgs(int argc, char* argv[]) {
          "IP address for receiver to listen on (optional; auto-detected if omitted)")
         ("recv-port", po::value<uint16_t>(&args.recv_port)->default_value(19522),
          "Starting UDP port for receiver (default: 19522)")
+        ("recv-bufsize-mb", po::value<size_t>(&args.recv_bufsize_mb)->default_value(3),
+         "Receiver: socket receive buffer per UDP port in MB (default: 3; must not exceed "
+         "net.core.rmem_max)")
+        ("recvmmsg", po::bool_switch(&args.use_recvmmsg)->default_value(false),
+         "Receiver: use the recvmmsg optimization (many packets per system call)")
+        ("recv-batch", po::value<unsigned int>(&args.recv_batch)->default_value(100),
+         "Receiver: packets per recvmmsg call (default: 100; with --recvmmsg)")
         ("recv-threads", po::value<size_t>(&args.recv_threads)->default_value(1),
          "Number of receiver threads (default: 1)")
         ("output-pattern,o", po::value<std::string>(&args.output_pattern)->default_value("event_{:08d}.dat"),
@@ -867,7 +903,18 @@ CommandLineArgs parseArgs(int argc, char* argv[]) {
                 throw std::runtime_error("--uri is required when --recv is enabled");
             if (args.event_timeout_ms <= 0)
                 throw std::runtime_error("--event-timeout must be greater than 0");
+            // SO_RCVBUF is an int: keep it well inside that.
+            if (args.recv_bufsize_mb == 0 || args.recv_bufsize_mb > 1024)
+                throw std::runtime_error("--recv-bufsize-mb must be between 1 and 1024");
+            if (args.recv_batch == 0 || args.recv_batch > 1024)
+                throw std::runtime_error("--recv-batch must be between 1 and 1024 (IOV_MAX)");
         }
+        const bool recv_tuning_given = !vm["recv-bufsize-mb"].defaulted()
+            || vm["recvmmsg"].as<bool>() || !vm["recv-batch"].defaulted();
+        if (recv_tuning_given && !args.recv_data)
+            throw std::runtime_error("--recv-bufsize-mb, --recvmmsg and --recv-batch require --recv");
+        if (!vm["recv-batch"].defaulted() && !vm["recvmmsg"].as<bool>())
+            throw std::runtime_error("--recv-batch requires --recvmmsg");
 
         if (!args.send_data && !args.recv_data) {
             if (args.tree_name.empty())
@@ -900,10 +947,30 @@ int main(int argc, char* argv[]) {
         if (args.recv_data) {
             signal(SIGINT, signalHandler);
 
+            // Check the socket buffer against the kernel limit before registering with the
+            // LB: E2SAR fails openAndStart() if the kernel caps SO_RCVBUF below the request,
+            // and by then the worker is already registered.
+            {
+                std::ifstream f("/proc/sys/net/core/rmem_max");
+                long long rmem_max = 0;
+                if (f >> rmem_max) {
+                    const long long want = static_cast<long long>(args.recv_bufsize_mb) * 1024 * 1024;
+                    if (want > rmem_max) {
+                        std::cerr << "Error: --recv-bufsize-mb " << args.recv_bufsize_mb
+                                  << " exceeds net.core.rmem_max (" << rmem_max / (1024 * 1024)
+                                  << " MB); raise the sysctl or lower the option" << std::endl;
+                        return 1;
+                    }
+                }
+            }
+            if (!selectRecvOptimizations(args.use_recvmmsg))
+                return 1;
+
             auto reassembler = initializeReassembler(
                 args.ejfat_uri, args.recv_ip, args.recv_port,
                 args.recv_threads, args.event_timeout_ms,
-                args.withCP, args.validate);
+                args.withCP, args.validate,
+                args.recv_bufsize_mb, args.recv_batch);
 
             if (!reassembler) {
                 std::cerr << "Failed to initialize E2SAR reassembler" << std::endl;

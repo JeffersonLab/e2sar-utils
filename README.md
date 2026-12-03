@@ -77,7 +77,10 @@ Read-only:      e2sar-root --toy|--gluex --tree <name> [--dir <dir>] [<file.root
 | `--recv-ip <ip>` | — | IP address for receiver |
 | `--eventsrcid N` | 1 | Event source ID passed to E2SAR Segmenter |
 | `--recv-port N` | 19522 | Starting UDP port for receiver |
-| `--recv-threads N` | 1 | Number of reassembler receive threads |
+| `--recv-threads N` | 1 | Number of reassembler receive threads (one UDP port each) |
+| `--recv-bufsize-mb N` | 3 | Socket receive buffer per UDP port, in MB. Must not exceed `net.core.rmem_max`; checked before the worker registers with the LB. Raise it (e.g. 64) for unpaced senders: the 3 MB default overflows at about 5–6 Gbps bursts |
+| `--recvmmsg` | false | Receive many packets per system call (E2SAR `recvmmsg` optimization; Linux only) |
+| `--recv-batch N` | 100 | Packets per `recvmmsg` call (with `--recvmmsg`) |
 | `-o, --output-pattern` | `event_{:08d}.dat` | Output filename pattern for received events |
 | `--event-timeout N` | 500 | Reassembly timeout in ms |
 | `--nosave` | false | Count received batches only; do not write event files |
