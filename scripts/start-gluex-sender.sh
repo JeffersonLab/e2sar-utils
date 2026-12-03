@@ -32,7 +32,7 @@ DATAVOL=/nvme/haidis/gluex/eta3pi_trees/data2017
 CONTAINERPREFIX="e2sar-root"
 LOOPPREFIX="/tmp/stop-e2sar-loop"
 SINGLETONPREFIX="/tmp/e2sar-loop-running"
-E2SAR_ROOT_VER="0.1.3a14"   # image must support --repeat together with --parallel (E2SAR 0.4.0rc1)
+E2SAR_ROOT_VER="0.1.3a15"   # image must support --repeat together with --parallel (E2SAR 0.4.0rc1)
 EJFATURIS=('ejfats://a6fd0e1f4cf64948ba7d5d30e1b604c4@ejfat-lb.es.net:18048/lb/60?sync=192.188.29.6:19054&data=192.188.29.54&data=[2001:400:a300::54]'
         'ejfats://fb14841f350d45fda2b730233deff0a8@ejfat-lb.es.net:18008/lb/334?sync=192.188.29.6:19010&data=192.188.29.10&data=[2001:400:a300::10]')
 

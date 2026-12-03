@@ -134,7 +134,7 @@ Read-only:      e2sar-root --toy|--gluex --tree <name> [--dir <dir>] [<file.root
 
 `--dir <path>` scans the directory non-recursively for `*.root` files (sorted alphabetically) and uses them as the file list. It is mutually exclusive with positional file arguments.
 
-`--parallel P` (default: 4) caps how many files are read at a time. Files are processed in sequential rounds of P: each round forks P child processes (one per file), sends their data through a shared Segmenter, then reaps all children before starting the next round. After all rounds complete, `stopThreads()` ensures the send queue is fully drained before the process exits.
+`--parallel P` (default: 4) caps how many files are read at a time. Each file gets its own child process. As soon as one finishes, the next file starts, so P readers stay busy even when file sizes differ. All data goes through one shared Segmenter, and `stopThreads()` drains the send queue before the process exits.
 
 `--repeat N` sends every batch N times. Each file is still read once: the parent queues the same buffer N times and frees it after the last copy is sent. Each copy gets its own event number, so the copies of one batch have consecutive event numbers and count as separate events at the load balancer and the reassembler.
 
@@ -151,7 +151,7 @@ While sending, the parent prints a goodput line every `--report-interval` second
 Goodput counts the payload of batches E2SAR has finished sending (headers excluded). If `in flight` stays at the limit, sending is the bottleneck; if it stays near 0, reading is. The child processes print `Batches read | Physics events read | MB read` lines, which count reading only. The final statistics include `Total batches sent`, `Total payload sent (MB)` and `Goodput (Gbps)`.
 
 ```bash
-# Process 7 files in rounds of 3 (rounds: 3+3+1)
+# Process 7 files, 3 at a time
 ./build/bin/e2sar-root --toy -t dalitz_root_tree --send \
   -u "ejfat://..." --dir data/ --parallel 3 --rate 0.5
 ```

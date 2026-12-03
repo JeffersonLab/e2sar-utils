@@ -38,7 +38,7 @@ when it is present.  For an immediate kill, use `stop-gluex-sender.sh`.
 **Notes:**
 
 - Requires Podman and the `docker.io/ibaldin/e2sar-utils` image. The tag is pinned by
-  `E2SAR_ROOT_VER` in the script (currently `0.1.3a14`), the same in
+  `E2SAR_ROOT_VER` in the script (currently `0.1.3a15`), the same in
   `start-gluex-multidata-sender.sh`.
 - Data volume is hard-coded to `/nvme/haidis/gluex/eta3pi_trees/data2017`
   inside the container (mounted from the host path in the script).

@@ -130,15 +130,14 @@ Events are processed in configurable batches to bound memory usage:
 
 #### Multi-file parallel sending (`--parallel`)
 
-When sending, files are processed in sequential rounds of up to `--parallel` files at a time (default 4). Within each round:
+When sending, files are read through a work queue that keeps up to `--parallel` files in progress (default 4):
 
 1. The Segmenter is created once up front (child processes only write to pipes, never call into gRPC, so forking after Segmenter creation is safe).
-2. Up to N child processes are forked — one per file in the round. Each child reads its ROOT file and writes serialized batches to a pipe.
-3. The parent spawns one reader thread per pipe; each thread takes an in-flight slot, reads the next batch off its pipe and calls `addToSendQueue` on the shared Segmenter (N times with `--repeat N`).
-4. When all reader threads finish, child processes are reaped, then the next round begins.
-5. After all rounds, `segmenter->stopThreads()` blocks until the send queue is fully drained before stats are printed and the process exits.
+2. For each file, a child process is forked. It reads its ROOT file and writes serialized batches to a pipe. A parent reader thread takes an in-flight slot, reads the next batch off the pipe and calls `addToSendQueue` on the shared Segmenter (N times with `--repeat N`).
+3. When a reader thread hits end-of-stream (or fails), it closes its pipe and posts its file index. The main thread reaps that child and immediately starts the next file. There are no rounds: an earlier version waited for every file in a round of P, so each round lasted as long as its largest file, and about half the readers sat idle (LB sweep phase 3; corpus files differ up to 4× in size).
+4. After all files, `segmenter->stopThreads()` blocks until the send queue is fully drained before stats are printed and the process exits.
 
-**FD accounting:** peak open FDs per round = 2×N (pipe pairs), dropping to N after each fork, then 0 after reader threads return. Total file count never accumulates.
+**FD accounting:** at most P pipes and P children exist at a time. The parent keeps each pipe's read end in `open_read_fds`, and a new child closes all of them. `pipe()`, `fork()` and each reader thread's close-and-erase all happen under `open_fds_mtx`, so a child never sees a stale or reused fd number. `cout_mutex` is also held across `fork()` (see below).
 
 **`--dir` option:** scans the given directory non-recursively for `*.root` files (sorted), populating the file list. Mutually exclusive with positional file arguments.
 
