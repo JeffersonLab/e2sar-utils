@@ -264,8 +264,8 @@ def limit_hint(m):
         hints.append("receiver-sockets")
     if (m.get("reas_enqueue_loss") or 0) > 0:
         hints.append("receiver-consumer")
-    if (m.get("rcv_max_thread_pct") or 0) >= 90:
-        hints.append("receiver-thread")
+    # Receive-thread CPU% is not used: E2SAR's receive loop busy-polls (select() timeout is
+    # not reset), so its threads sit near 100% at any rate. See the spec's findings.
     if loss is not None and loss > 1e-4 and not hints:
         hints.append("path-loss")
     if (m.get("send_errors") or 0) > 0 or (m.get("snd_udp_sndbuferr") or 0) > 0:

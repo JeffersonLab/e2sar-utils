@@ -57,13 +57,17 @@ else
     [[ -n "${RECV_PROXY:-}" ]] && OPTS+=(-o "ProxyCommand=$RECV_PROXY")
 fi
 
+# Commands travel base64-encoded as an argument to bash (see run_point.sh), so the remote
+# login shell (tcsh on ejfat-fs) never parses them; stdin stays free for the URI or a script.
+rbash() { local b; b=$(printf '%s' "$*" | base64 | tr -d '\n'); printf "bash -c 'eval \"\$(echo \"\$0\" | base64 -d)\"' %s" "$b"; }
+
 if [[ "$WITH_URI" == true ]]; then
     [[ -n "$CMD" ]] || die "--uri needs a command"
     [[ -r "${EJFAT_URI_FILE:-}" ]] || die "EJFAT_URI_FILE not readable: ${EJFAT_URI_FILE:-unset}"
     REMOTE="read -r EJFAT_URI; export EJFAT_URI; $CMD"
-    exec ssh "${OPTS[@]}" "$HOST" "$(printf 'bash -c %q' "$REMOTE")" < "$EJFAT_URI_FILE"
+    exec ssh "${OPTS[@]}" "$HOST" "$(rbash "$REMOTE")" < "$EJFAT_URI_FILE"
 elif [[ -n "$CMD" ]]; then
-    exec ssh -n "${OPTS[@]}" "$HOST" "$(printf 'bash -c %q' "$CMD")"
+    exec ssh -n "${OPTS[@]}" "$HOST" "$(rbash "$CMD")"
 else
     # No command: run the script on stdin.
     [[ -t 0 ]] && die "no command given and stdin is a terminal"

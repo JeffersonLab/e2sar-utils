@@ -122,11 +122,15 @@ RSEP="${RECV_RUN_SEP-}"
 RECV_CMD="$RECV_PODMAN run -d --rm --network=host --name $RECV_NAME --stop-signal=SIGINT \
 --stop-timeout=20 -e EJFAT_URI $IMAGE $RSEP sh -c 'exec e2sar-root -u \"\$EJFAT_URI\" ${RECV_OPTS[*]}'"
 
-# First F files of the sorted corpus, as container paths.
-SEND_CMD="cd $SENDER_DATA_DIR || exit 3; FILES=\$(ls -1 -- *.root | sort | head -n $F | sed 's#^#/data/#' | tr '\n' ' '); \
-[ \$(echo \$FILES | wc -w) -eq $F ] || { echo 'corpus has fewer than $F files' >&2; exit 3; }; \
-$SENDER_PODMAN run --rm --network=host --name $SEND_NAME --security-opt label=disable \
--v $SENDER_DATA_DIR:/data:ro -e EJFAT_URI $IMAGE sh -c \"exec e2sar-root -u \\\"\\\$EJFAT_URI\\\" ${SEND_OPTS[*]} \$FILES\""
+# First F files of the sorted corpus, as container paths. Built as a plain bash command:
+# list the files, then exec podman with e2sar-root and the file list as arguments.
+# EJFAT_URI reaches e2sar-root through the container environment; the inner sh expands it.
+SEND_INNER="exec e2sar-root -u \"\$EJFAT_URI\" ${SEND_OPTS[*]} \"\$@\""
+SEND_CMD="cd $SENDER_DATA_DIR || exit 3
+FILES=(); while IFS= read -r f; do FILES+=("/data/\$f"); done < <(ls -1 -- *.root | sort | head -n $F)
+[ \${#FILES[@]} -eq $F ] || { echo 'corpus has fewer than $F files' >&2; exit 3; }
+exec $SENDER_PODMAN run --rm --network=host --name $SEND_NAME --security-opt label=disable \
+  -v $SENDER_DATA_DIR:/data:ro -e EJFAT_URI $IMAGE sh -c $(printf %q "$SEND_INNER") sh \"\${FILES[@]}\""
 
 LBADM_CMD="$RECV_PODMAN run --rm --network=host -e EJFAT_URI $IMAGE $RSEP lbadm ${LBADM_FLAGS:-} --status"
 
@@ -142,21 +146,32 @@ fi
 # ---------------------------------------------------------------- ssh helpers
 # One multiplexed connection per host for the whole run: every command reaches the same
 # login node, and authentication happens once.
-CTL_DIR="$(mktemp -d "${TMPDIR:-/tmp}/e2sar-sweep-ssh.XXXXXX")"
+# Short directory on purpose: a Unix socket path is limited to ~104 bytes, and macOS's
+# $TMPDIR plus the 40-character %C hash goes past that (ssh then fails with exit 255).
+CTL_DIR="$(mktemp -d /tmp/e2s.XXXXXX)"
 SSH_OPTS=(-o ControlMaster=auto -o "ControlPath=$CTL_DIR/%C" -o ControlPersist=900
           -o ServerAliveInterval=15 -o BatchMode=yes)
 # Per-host extra options from sweep.conf (word-split on purpose), plus an optional
 # ProxyCommand for the receiver (jump through the Perlmutter round-robin to a pinned node).
+# The sender normally uses the user's own ssh config (ProxyJump + ControlMaster), whose
+# shared master is what makes BatchMode work on hosts that only accept passwords. So the
+# sender gets no runner ControlPath unless SENDER_OWN_MUX=true.
+SND_BASE=(-o ServerAliveInterval=15 -o BatchMode=yes)
+[[ "${SENDER_OWN_MUX:-false}" == true ]] && SND_BASE=("${SSH_OPTS[@]}")
 # shellcheck disable=SC2206
-SND_SSH=("${SSH_OPTS[@]}" ${SENDER_SSH_OPTS:-})
+SND_SSH=("${SND_BASE[@]}" ${SENDER_SSH_OPTS:-})
 # shellcheck disable=SC2206
 RCV_SSH=("${SSH_OPTS[@]}" ${RECV_SSH_OPTS:-})
 [[ -n "${RECV_PROXY:-}" ]] && RCV_SSH+=(-o "ProxyCommand=$RECV_PROXY")
-# Remote commands are written in bash, but login shells differ (ejfat-fs uses tcsh), so
-# every command runs as 'bash -c <quoted command>'. printf %q quotes it for the remote
-# login shell, which then hands it to bash unchanged. NERSC login banners go to stderr
+# Remote commands are written in bash, but login shells differ (ejfat-fs uses tcsh, which
+# can't parse bash quoting). So each command travels base64-encoded as an argument:
+#   bash -c 'eval "$(echo "$0" | base64 -d)"' <base64>
+# The login shell sees only a single-quoted string and plain base64; stdin stays free for
+# the LB URI. NERSC login banners go to stderr
 # and are dropped with LogLevel=QUIET in RECV_SSH_OPTS.
-rbash() { printf 'bash -c %q' "$*"; }
+# Encoded as base64 so that no login shell (tcsh mangles bash's $'...' quoting of
+# multi-line commands) ever has to parse the command itself.
+rbash() { local b; b=$(printf '%s' "$*" | base64 | tr -d '\n'); printf "bash -c 'eval \"\$(echo \"\$0\" | base64 -d)\"' %s" "$b"; }
 on_sender() { ssh "${SND_SSH[@]}" "$SENDER_HOST" "$(rbash "$*")"; }
 on_recv()   { ssh "${RCV_SSH[@]}" "$RECV_HOST" "$(rbash "$*")"; }
 with_uri()  {
@@ -196,7 +211,7 @@ cleanup() {
     [[ "$SAMPLERS" == true ]] && stop_samplers
     [[ "$RECV_UP" == true ]] && stop_receiver
     on_sender "$SENDER_PODMAN rm -f $SEND_NAME >/dev/null 2>&1; true" >/dev/null 2>&1
-    ssh "${SND_SSH[@]}" -O exit "$SENDER_HOST" >/dev/null 2>&1
+    [[ "${SENDER_OWN_MUX:-false}" == true ]] && ssh "${SND_SSH[@]}" -O exit "$SENDER_HOST" >/dev/null 2>&1
     ssh "${RCV_SSH[@]}" -O exit "$RECV_HOST" >/dev/null 2>&1
     rm -rf "$CTL_DIR"
     exit $rc
@@ -206,11 +221,33 @@ trap 'fail "interrupted"' INT TERM
 
 # ---------------------------------------------------------------- 1. clean state
 log "run $RUN_ID${PHASE:+ ($PHASE)}: P=$P N=$N S=${S:-default} B=$B R=$R K=${K:-default} sendmmsg=$([[ $NO_SENDMMSG == true ]] && echo off || echo on) T=$T F=$F"
-on_recv "$RECV_PODMAN ps --format '{{.Names}}' | grep -q '^e2sar' && exit 1; exit 0" \
-    || fail "an e2sar container is already running on $RECV_HOST"
-on_sender "$SENDER_PODMAN ps --format '{{.Names}}' | grep -q '^e2sar' && exit 1; \
-ls /tmp/e2sar-loop-running-* /tmp/e2sar-multi-loop-running-* >/dev/null 2>&1 && exit 2; exit 0" \
-    || fail "an e2sar container or start-script loop is active on $SENDER_HOST"
+# Open both multiplexed connections first, with retries: the Perlmutter jump sometimes
+# fails on the first try (ssh exit 255), and that must not be mistaken for a check result.
+connect() {
+    local fn=$1 name=$2 i
+    for i in 1 2 3; do
+        "$fn" true >/dev/null 2>&1 && return 0
+        sleep $((i * 3))
+    done
+    fail "cannot connect to $name (ssh failed 3 times)"
+}
+connect on_recv "$RECV_HOST"
+connect on_sender "$SENDER_HOST"
+# Exit codes: 0 clean, 1 container running, 2 start-script loop; anything else is an error.
+on_recv "$RECV_PODMAN ps --format '{{.Names}}' | grep -q '^e2sar' && exit 1; exit 0"
+case $? in
+    0) ;;
+    1) fail "an e2sar container is already running on $RECV_HOST" ;;
+    *) fail "could not check for running containers on $RECV_HOST" ;;
+esac
+on_sender "$SENDER_PODMAN ps --format '{{.Names}}' 2>/dev/null | grep -q '^e2sar' && exit 1; \
+ls /tmp/e2sar-loop-running-* /tmp/e2sar-multi-loop-running-* >/dev/null 2>&1 && exit 2; exit 0"
+case $? in
+    0) ;;
+    1) fail "an e2sar container is already running on $SENDER_HOST" ;;
+    2) fail "a start-script loop is active on $SENDER_HOST" ;;
+    *) fail "could not check for running containers on $SENDER_HOST" ;;
+esac
 with_uri "$RECV_HOST" "$LBADM_CMD" > "$RUN_DIR/lb_status_before.txt" 2>&1 \
     || fail "lbadm --status failed (see lb_status_before.txt)"
 grep -q '^\[ name=' "$RUN_DIR/lb_status_before.txt" \
@@ -248,8 +285,9 @@ grep -q '^\[ name=' "$RUN_DIR/lb_status_registered.txt" || fail "receiver is not
 sleep 3   # about two LB epochs, so the worker has slots before data arrives
 
 # ---------------------------------------------------------------- 5. samplers
-on_sender "nohup $SENDER_WORK_DIR/sample_host.sh $SENDER_IFACE $S_RUN/sender 1 e2sar-root > /dev/null 2>&1 < /dev/null &"
-on_recv   "nohup $RECV_WORK_DIR/sample_host.sh $RECV_IFACE $R_RUN/recv 1 e2sar-root \$(id -u) > /dev/null 2>&1 < /dev/null &"
+# Started via 'bash <script>': /tmp on ejfat-fs is mounted noexec.
+on_sender "nohup bash $SENDER_WORK_DIR/sample_host.sh $SENDER_IFACE $S_RUN/sender 1 e2sar-root > /dev/null 2>&1 < /dev/null &"
+on_recv   "nohup bash $RECV_WORK_DIR/sample_host.sh $RECV_IFACE $R_RUN/recv 1 e2sar-root \$(id -u) > /dev/null 2>&1 < /dev/null &"
 SAMPLERS=true
 
 # ---------------------------------------------------------------- 6. sender

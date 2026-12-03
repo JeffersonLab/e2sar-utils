@@ -338,6 +338,78 @@ continuing with phases 3–9.
    rate is the stretch goal.
 7. **Tooling:** commit it under `tests/lb_sweep/`.
 
+## Findings during execution
+
+### Phase 0 (2026-12-03)
+- **ejfat-fs:**
+  - Hardware: 2× EPYC 7763 (128 cores, 2 NUMA nodes, fixed 2.45 GHz, no boost), 1 TB RAM.
+  - NIC: `enp1s0f1np1` mlx5, 100 GbE, MTU 9000, NUMA node 0, route to the LB data address.
+  - `wmem_max` 128 MB. Login shell tcsh. `/tmp` is mounted **noexec**, so samplers run as
+    `bash sample_host.sh`.
+  - Corpus: 350 files, 148 GB. The image digest matches the registry (`e36f7a7e…`).
+- **One reader on ejfat-fs: about 0.35 Gbps.** The same GlueX file `030735` (identical
+  sha256) reads in 6.0 s here versus 2.4 s on the Mac. Repeated reads aren't faster, so it's
+  CPU-bound. Even 16 readers give at most about 5.6 Gbps; `--repeat` is the lever.
+- **Receiver: login26.**
+  - login15's `/images` (podman-hpc local storage) was 100% full, so podman-hpc failed. Across
+    13 login nodes, usage ranged from 57% to 99%.
+  - login26: 244 CPUs, but the per-user cgroup caps it at **32 cores**. `rmem_max` is 2 GB.
+    `hsnb0` (400 Gb, MTU 9000) is on the route to the LB.
+  - The image was pulled there and moved to `$SCRATCH`.
+  - podman-hpc needs `--` between the image and the command, otherwise it parses the
+    command's options as its own.
+- **LB 2 (lb/334):** valid until 2027-02-24, no workers. ejfat-fs (129.57.177.19) is a
+  registered sender. The control-plane certificate is InCommon RSA Server CA 2 /
+  USERTrust (not eMudhra) and verifies from login26.
+- **Tooling fixes:**
+  - Remote commands are sent base64-encoded to `bash`, because tcsh can't parse bash quoting.
+  - Short ControlPath (`/tmp/e2s.*`): macOS `$TMPDIR` made the socket path too long.
+  - The sender uses the user's own ssh config (ProxyJump `login.jlab.org` plus a shared
+    ControlMaster), because ejfat-fs accepts only passwords. The receiver jump retries the
+    connection.
+  - The `mapfile` bash-4 feature was replaced so the simulated hosts (bash 3.2) still work.
+
+### E2SAR receive thread spins (upstream bug)
+
+`Reassembler::RecvThreadState::_threadBody()` (`src/e2sarDPReassembler.cpp`, in rc1 and
+`main` 71de1c2) calls `select(..., &sleep_tv)` with a `timeval` member that is set once, in
+the constructor (10 ms). Linux decrements the timeout in place, so after the first timeout
+`sleep_tv` is 0 and `select()` returns immediately from then on. The receive thread then
+busy-polls.
+
+Phase 1: one receive thread at 99% CPU (30% user, 67% sys) for the whole run, at only
+about 5k packets/s (0.37 Gbps). CPU% of receive threads is therefore no signal of receiver
+load. Use loss, `RcvbufErrors` and `Enqueue loss` instead.
+
+Fix: reset `sleep_tv` before each `select()` (or use a local `timeval`). This isn't a
+blocker for the sweep, but it costs one core per receive thread. Report it upstream.
+
+### E2SAR Segmenter dispatcher also spins (upstream)
+
+`Segmenter::SendThreadState::_threadBody()` loops `while(!threadsStop) { while(eventQueue.pop(item)) {...} }`
+with no wait when the queue is empty (the condition-variable wait is commented out). The
+dispatcher therefore uses one full core (99% user) whenever the sender is up, even at
+0.37 Gbps. In the sender's per-thread CPU it shows as a parent thread at 100%. Subtract it
+when you compare sender CPU between runs; it doesn't grow with load.
+
+### Phase 1 (2026-12-03): smoke test and single-reader baseline
+
+| Run | Rate | Files | Batches sent / received | Loss | Steady goodput | Sender tx | Receiver rx | Sender CPU (cores) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `p1-smoke-r0.5` | 0.5 Gbps | 4 (2.1 GB) | 925 / 925 | 0 | 0.37 Gbps | n/a (sampler didn't run) | 0.45 Gbps | n/a |
+| `p1-base-unl` | unlimited | 4 | 925 / 925 | 0 | 0.365 Gbps | 0.39 Gbps | 0.44 Gbps | 2.3: 1.0 dispatcher spin, about 1 reader at 96–98%, rest send threads |
+
+- **The path works end to end:**
+  - LB 2 delivered every batch to login26.
+  - `Batch loss` 0, `Enqueue loss` 0, `DataID mismatches` 0, no UDP buffer errors on
+    either side.
+  - The worker deregistered after each run.
+- **Single-reader baseline, about 0.37 Gbps.** It equals the read rate measured in phase 0,
+  and `in flight` stayed at 0–1 of 8 throughout. So the rate limit of 0.5 never applied: the
+  reader is the limit. (`rcv_rx` is higher than goodput because it counts LB/RE/UDP/IP
+  headers and the 1 s window edges.)
+- The sender sampler didn't run in the smoke run (noexec `/tmp`). Fixed before the baseline.
+
 ## Results
 
 (To be filled in during T4.)
