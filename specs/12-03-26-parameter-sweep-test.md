@@ -691,9 +691,19 @@ which include unrelated traffic and overstated the loss at 12â€“24 Gbps (0.003â€
 - **24 Gbps of goodput (N=64, T=8: 0.011% batch loss) is the highest rate measured within the
   0.02% threshold, not the path's capacity.** The sender, the receiver and the path all carried
   45 Gbps. Only the loss rate rises. No runs were made between 24 and 45 Gbps, so where loss
-  crosses 0.02% is unknown; a run at N=96 (about 34 Gbps, T=12) would narrow it. The loss above
-  24 Gbps can't be fixed by host settings, so it's worth raising with ESnet (LB 2 data-plane
-  capacity, NERSC ingress).
+  crosses 0.02% is unknown; a run at N=96 (about 34 Gbps, T=12) would narrow it.
+- **Where the packets are lost is not settled.** The user pointed to E2SAR
+  [#207](https://github.com/JeffersonLab/E2SAR/issues/207) (duplicate fragments in the
+  Reassembler); [#203](https://github.com/JeffersonLab/E2SAR/issues/203) (hidden `ENOBUFS` send
+  drops) is also relevant.
+  - **Against #207:** the receiver got *fewer* datagrams than were sent, by exactly the fragments
+    missing from the lost batches, and no lost batch reported 118 or more fragments.
+  - **Against #203:** `SndbufErrors` stayed at 0, and the sending NIC's transmit count matches
+    E2SAR's count.
+  - **Not excluded:** ejfat-fs's NIC shows link-level pause frames since boot (not sampled per
+    run), and the receiver's Slingshot NIC counters weren't read.
+  - Analysis in `docs/sending-rate-sweep-report.md` section 1.4.1, with a follow-up plan (rerun
+    N=128 with `ethtool -S` sampling, LB 2 counters from ESnet).
 
 ## Results
 

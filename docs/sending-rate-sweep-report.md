@@ -15,12 +15,16 @@ Per-run data is in `tmp/sweep/`, which is untracked.
 - **One receiver took 46 Gbps (631k packets/s) with zero host drops.** It needed 16 receive
   threads, a 64 MB socket buffer per port, and batched receive, on a login node limited to
   32 cores per user.
-- **The network path carried the full 45 Gbps, but its packet loss rises with rate.**
+- **The full 45 Gbps was carried end to end, but packet loss rises with rate.**
   - At 45 Gbps, 99.85% of packets arrived, and 44.3 Gbps of complete batches were delivered.
-  - The other 0.15% of packets went missing between ejfat-fs and login26, with no drop counter
-    rising on either host. At 12–24 Gbps only 0.0004–0.002% went missing.
-  - Lost packets cluster within batches (about 30 of a batch's ~117 packets each time), so
+    The other 0.15% went missing; at 12–24 Gbps only 0.0004–0.002% did.
+  - Lost packets cluster within batches (about 30 of a batch's 118 packets each time), so
     0.15% packet loss became 0.57% batch loss.
+  - **Where the packets are lost is not settled** (section 1.4.1). No drop counter we read on
+    either host rose, which points away from the hosts. But two known E2SAR issues, #203 (hidden
+    send drops) and #207 (duplicate fragments), can produce or mask loss that these counters
+    don't show, and a counter we didn't sample could also hide it. The data argues against
+    #207 being the cause here.
   - **24 Gbps is the highest rate measured within the 0.02% batch-loss threshold, not a
     capacity limit.** No runs were made between 24 and 45 Gbps, so where the loss crosses that
     threshold is unknown.
@@ -109,19 +113,79 @@ The remaining gap from the ideal comes from small files and from the cost of sta
 - **Each receive thread handles about 85–90k packets/s.** At 64 copies, 4 threads saturated
   (about 76% of their time in the kernel) and dropped packets. With 8 threads there were no
   drops at 23.5 Gbps, and with 16 threads none at 46 Gbps.
-- **The path carried 45 Gbps; its packet loss rises with rate:**
-  - At 45 Gbps, 47,404 of 30.9 million packets (0.15%) never reached login26, while every drop
-    counter on both hosts stayed at zero. The other 99.85% arrived, and 44.3 Gbps of complete
-    batches were delivered.
+- **45 Gbps was carried end to end; packet loss rises with rate:**
+  - At 45 Gbps, 47,404 of 30.9 million packets (0.15%) that E2SAR counted as sent were not
+    counted by the receiver. The other 99.85% arrived, and 44.3 Gbps of complete batches were
+    delivered.
   - At 12 and 24 Gbps only 29 and 372 packets went missing (0.0004% and 0.002%).
   - The losses were spread evenly through the run, and each lost batch was missing about 30 of
-    its ~117 packets. That clustering suggests short bursts of drops (for example, a queue
+    its 118 packets. That clustering suggests short bursts of drops (for example, a queue
     overflowing briefly) rather than random single-packet loss. This is an inference.
-  - The likely places are the ESnet path, the LB FPGA, or NERSC's ingress. **Worth raising with
-    ESnet.**
+  - Where they were lost is discussed in section 1.4.1.
 - Packet counts in this table are E2SAR's own: the sender's `Total UDP packets sent` and the
   receiver's `Total packets`. The hosts' general network counters include other traffic and
   overstate the loss at low rates.
+
+### 1.4.1 Where the missing packets went (open)
+
+Counters at each stage, from the sampler (`/proc`) and from E2SAR's own statistics. All are
+deltas over the run.
+
+| Stage | 12 Gbps (N=32) | 24 Gbps (N=64, T=8) | 45 Gbps (N=128, T=16) |
+| --- | --- | --- | --- |
+| Sender: E2SAR `msgCnt` (packets it handed to `sendmsg`) | 7,721,312 | 15,442,624 | 30,885,248 |
+| Sender: kernel UDP `OutDatagrams` (all UDP on the host) | 7,721,378 | 15,442,681 | 30,885,305 |
+| Sender: kernel UDP `SndbufErrors` | 0 | 0 | 0 |
+| Sender: NIC `tx_packets` / `tx_drop` | 7,721,958 / 0 | 15,442,991 / 0 | 30,885,611 / 0 |
+| Receiver: NIC `rx_drop` | 0 | 0 | 0 |
+| Receiver: kernel UDP `InDatagrams` (all UDP on the host) | 7,721,483 | 15,442,477 | 30,838,171 |
+| Receiver: kernel UDP `RcvbufErrors` / `InErrors` | 0 / 0 | 0 / 0 | 0 / 0 |
+| Receiver: E2SAR `totalPackets` | 7,721,283 | 15,442,252 | 30,837,844 |
+| **Missing (E2SAR sent − E2SAR received)** | **29** | **372** | **47,404** |
+| Fragments missing from the batches the receiver listed as lost | 29 | 372 | 47,839 |
+
+What this shows:
+- **The sending host put every packet on the wire, according to its counters.** E2SAR's count,
+  the kernel's UDP count and the NIC's transmit count agree (the small excess is other UDP
+  traffic). `SndbufErrors` stayed at 0.
+- **The receiving host's kernel never saw the missing packets.** UDP `InDatagrams` is short by
+  the same amount, and none of its drop counters rose.
+- **Every missing packet is accounted for by an incomplete batch.** The deficit matches the
+  fragments missing from the lost batches, exactly at 12 and 24 Gbps and within 1% at 45 Gbps.
+  No lost batch reported more fragments than a batch has (118).
+
+**Known E2SAR issues that could be involved:**
+- **[#207](https://github.com/JeffersonLab/E2SAR/issues/207), duplicate fragments in the Reassembler.**
+  A duplicate inflates the received-byte count, so the batch either completes early with a gap,
+  or never completes and is counted as lost even though every fragment arrived.
+  - **Evidence against it here:**
+    - Duplicates would make the receiver see *more* datagrams than were sent. Here it saw
+      fewer, by exactly the fragments missing from the lost batches.
+    - No lost batch reported 118 or more fragments, which a batch lost purely to a duplicate
+      would.
+    - The issue itself states that E2SAR doesn't produce duplicates today.
+  - **What remains possible:** a duplicate could be hidden by a real loss in the same batch, and
+    batches that completed early with a gap would be counted as delivered. Detecting that needs
+    the per-batch content checks or the `duplicateDiscards` statistic proposed in #207.
+- **[#203](https://github.com/JeffersonLab/E2SAR/issues/203), hidden send drops.** E2SAR doesn't
+  set `IP_RECVERR`, so a datagram dropped in the sending host's device queue (`ENOBUFS`) is
+  still counted as sent.
+  - **Evidence against it here:** the kernel counts such drops in `SndbufErrors`, which stayed at
+    0, and the sending NIC's transmit counter matches E2SAR's count.
+  - **A caveat:** ejfat-fs's NIC has sent link-level pause frames since boot
+    (`tx_global_pause` 6,569), and its receive side has discards. Neither was sampled per run,
+    so congestion at the sender's link during these runs can't be ruled out.
+- **Network path (ESnet, LB 2 FPGA, NERSC ingress).** It fits all the counters above. But the
+  receiver's NIC is a Slingshot interface (`cxi`) behind a bond, and drops on that fabric or in
+  NERSC's gateways might not show in the counters we read.
+
+**Conclusion:** the missing packets are most consistent with loss between the hosts. That
+isn't proven, and the E2SAR issues above can't be fully excluded. A follow-up would pin it down:
+- Rerun N=128 while sampling `ethtool -S` on ejfat-fs (pause, discards, out-of-buffer) and
+  the receiver's Slingshot counters.
+- Ask ESnet for LB 2 drop counters over the run window.
+- Run the same rate on loopback or a direct path, if one exists, to separate E2SAR from the
+  network.
 
 ### 1.5 Highest measured rates
 
@@ -131,9 +195,9 @@ The remaining gap from the ideal comes from small files and from the cost of sta
 | Highest rate measured | 1 reader × 128 copies, 128 send threads, receiver with 16 threads and a 64 MB buffer | **44.6** (44.3) | 0.57% (0.15%) |
 | One copy of the data, maximum | 16 readers × 1 copy | 5.6 (5.6) | 0 |
 
-- **Loss threshold:** raised from 0.01% to 0.02% during the sweep (user decision), because the
-  path alone loses about 0.01% of batches at 24 Gbps.
-- **Untested range:** no runs were made between 24 and 45 Gbps, so the rate at which path loss
+- **Loss threshold:** raised from 0.01% to 0.02% during the sweep (user decision), because about
+  0.01% of batches are lost at 24 Gbps with no host drop counter rising (section 1.4.1).
+- **Untested range:** no runs were made between 24 and 45 Gbps, so the rate at which the loss
   crosses 0.02% is unknown. One run at about 34 Gbps (96 copies, 12 receive threads) would
   narrow it down.
 - **Whether 0.57% is acceptable** depends on the application: E2SAR discards a batch that is
@@ -147,7 +211,7 @@ The remaining gap from the ideal comes from small files and from the cost of sta
 | `--parallel` rounds left about half the readers idle | e2sar-root | 35–45% lower send rate | Fixed in 0.1.3a15 (work queue) |
 | Receive thread busy-polls: the `select()` timeout is never reset | E2SAR Reassembler (0.3.2, 0.4.0rc1 and main) | Each receive thread uses a full core at any rate | Not fixed. Report upstream |
 | Segmenter dispatcher busy-polls when its queue is empty | E2SAR Segmenter | One sender core at 100% while sending | Not fixed. Report upstream |
-| Path packet loss rises with rate | ESnet / LB 2 / NERSC ingress | 0.002% of packets at 24 Gbps, 0.15% at 45 Gbps | Raise with ESnet |
+| Packet loss between sender and receiver rises with rate | Not settled (section 1.4.1). Most consistent with the path (ESnet / LB 2 / NERSC ingress); E2SAR #203 and #207 not fully excluded | 0.002% of packets at 24 Gbps, 0.15% at 45 Gbps | Follow-up run with NIC counters; raise with ESnet |
 | login15 `/images` was 100% full, so podman-hpc failed there | NERSC login node | Use another login node | Report to NERSC if it persists |
 
 ## 2. Does the pipeline need E2SAR 0.4.0rc1? (5–20 receiver nodes)
@@ -203,9 +267,14 @@ The remaining gap from the ideal comes from small files and from the cost of sta
 - **How to confirm:** check 0.3.x receivers by watching UDP `RcvbufErrors` on each worker
   (`nstat -az UdpRcvbufErrors` or `/proc/net/snmp`) during a run. If it rises, the buffer is too
   small whatever the version is.
-- **What limits the pipeline at the top rates is loss on the path, not the receivers.** At
-  45 Gbps, 0.15% of packets (0.57% of batches) are lost before reaching any worker, whatever
-  the receiver version or node count.
+- **What limits the pipeline at the top rates is packet loss before the receivers, not the
+  receivers themselves.** At 45 Gbps, 0.15% of packets (0.57% of batches) never reached the
+  receiving host, whatever the receiver version or node count. Where that loss happens is
+  still open (section 1.4.1).
+- **One reason to upgrade later: E2SAR's duplicate-fragment handling.** Issue #207 means a
+  duplicate fragment can make a batch complete early with a gap, or be counted as lost. Its fix
+  is planned for 0.5.0, not 0.4.0rc1, so neither version handles it today. That's a reason to
+  follow the 0.4/0.5 line, but not a reason to move to 0.4.0rc1 now.
 
 ## 3. Recommended settings
 
