@@ -130,15 +130,14 @@ Events are processed in configurable batches to bound memory usage:
 
 #### Multi-file parallel sending (`--parallel`)
 
-When sending, files are processed in sequential rounds of up to `--parallel` files at a time (default 4). Within each round:
+When sending, files are read through a work queue that keeps up to `--parallel` files in progress (default 4):
 
 1. The Segmenter is created once up front (child processes only write to pipes, never call into gRPC, so forking after Segmenter creation is safe).
-2. Up to N child processes are forked — one per file in the round. Each child reads its ROOT file and writes serialized batches to a pipe.
-3. The parent spawns one reader thread per pipe; each thread takes an in-flight slot, reads the next batch off its pipe and calls `addToSendQueue` on the shared Segmenter (N times with `--repeat N`).
-4. When all reader threads finish, child processes are reaped, then the next round begins.
-5. After all rounds, `segmenter->stopThreads()` blocks until the send queue is fully drained before stats are printed and the process exits.
+2. For each file, a child process is forked. It reads its ROOT file and writes serialized batches to a pipe. A parent reader thread takes an in-flight slot, reads the next batch off the pipe and calls `addToSendQueue` on the shared Segmenter (N times with `--repeat N`).
+3. When a reader thread hits end-of-stream (or fails), it closes its pipe and posts its file index. The main thread reaps that child and immediately starts the next file. There are no rounds: an earlier version waited for every file in a round of P, so each round lasted as long as its largest file, and about half the readers sat idle (LB sweep phase 3; corpus files differ up to 4× in size).
+4. After all files, `segmenter->stopThreads()` blocks until the send queue is fully drained before stats are printed and the process exits.
 
-**FD accounting:** peak open FDs per round = 2×N (pipe pairs), dropping to N after each fork, then 0 after reader threads return. Total file count never accumulates.
+**FD accounting:** at most P pipes and P children exist at a time. The parent keeps each pipe's read end in `open_read_fds`, and a new child closes all of them. `pipe()`, `fork()` and each reader thread's close-and-erase all happen under `open_fds_mtx`, so a child never sees a stale or reused fd number. `cout_mutex` is also held across `fork()` (see below).
 
 **`--dir` option:** scans the given directory non-recursively for `*.root` files (sorted), populating the file list. Mutually exclusive with positional file arguments.
 
@@ -182,7 +181,11 @@ Receiver:       e2sar-root --recv --uri <ejfat_uri> --recv-ip <ip> [OPTIONS]
 Read-only:      e2sar-root --toy|--gluex --tree <name> [--dir <dir>] [<file.root> ...]
 ```
 
-Key options: `--bufsize-mb` (batch size, default 10), `--mtu` (default 1500, max 9000), `--rate` (Gbps), `--withcp` (control plane), `--dir` (directory of ROOT files), `--parallel` (files read at a time, default 4, or 1 with `--repeat`), `--repeat` (send every batch N times, each file read once; combines with `--parallel`), `--numsocks` (send threads, default max(4, P × N)), `--max-inflight` (in-flight batch limit), `--report-interval` (goodput line period, default 5 s), `--dry-run` (print effective sender settings and exit), `--no-sendmmsg` (disable the default sendmmsg optimization).
+Key options: `--bufsize-mb` (batch size, default 10), `--mtu` (default 1500, max 9000), `--rate` (Gbps), `--withcp` (control plane), `--dir` (directory of ROOT files), `--parallel` (files read at a time, default 4, or 1 with `--repeat`), `--repeat` (send every batch N times, each file read once; combines with `--parallel`), `--numsocks` (send threads, default max(4, P × N)), `--max-inflight` (in-flight batch limit), `--report-interval` (goodput line period, default 5 s), `--dry-run` (print effective sender settings and exit), `--no-sendmmsg` (disable the default sendmmsg optimization). Receiver: `--recv-threads` (one UDP port each), `--recv-bufsize-mb` (SO_RCVBUF per port, default 3, checked against `net.core.rmem_max` before LB registration), `--recvmmsg` / `--recv-batch` (batched receive, Linux only).
+
+#### Receive-side settings
+
+The E2SAR default of a 3 MB socket receive buffer overflows when an unpaced sender bursts. In the LB sweep (phase 2, `specs/12-03-26-parameter-sweep-test.md`), P=2 N=8 averaged 4.4 Gbps but burst to 6.5 Gbps. It lost 9.7% at T=4 and 1.3% at T=8, all from `RcvbufErrors`, while a paced 4.5 Gbps run was lossless. `--recv-bufsize-mb` and `--recvmmsg` exist for this case. E2SAR's receive threads and the Segmenter dispatcher both busy-poll (about one core each at any rate), so receive-thread CPU% is not a load signal.
 
 ## Testing
 
@@ -237,6 +240,7 @@ Key options: `--bufsize-mb` (batch size, default 10), `--mtu` (default 1500, max
 | `--report-interval S` | not passed | Pass `--report-interval S` to the sender |
 | `--no-sendmmsg` | false | Pass `--no-sendmmsg` to the sender (A/B comparison) |
 | `--dataid N` | 0 | Data ID passed to Segmenter |
+| `--recv-opts "..."` | none | Extra receiver options, e.g. `"--recv-bufsize-mb 6"` (macOS caps socket buffers at `kern.ipc.maxsockbuf`, 8 MB) |
 
 Every run checks the send accounting. There must be one `Batches read` stream per file, all with equal counts, and `Total batches submitted` = `Total batches sent` = N × batches read. The receiver's file count must reach that total. The final `Goodput (Gbps)` must be > 0, and the highest `in flight` value must not exceed the limit.
 

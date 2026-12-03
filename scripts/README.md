@@ -38,7 +38,7 @@ when it is present.  For an immediate kill, use `stop-gluex-sender.sh`.
 **Notes:**
 
 - Requires Podman and the `docker.io/ibaldin/e2sar-utils` image. The tag is pinned by
-  `E2SAR_ROOT_VER` in the script (currently `0.1.3a13`), the same in
+  `E2SAR_ROOT_VER` in the script (currently `0.1.3a15`), the same in
   `start-gluex-multidata-sender.sh`.
 - Data volume is hard-coded to `/nvme/haidis/gluex/eta3pi_trees/data2017`
   inside the container (mounted from the host path in the script).
@@ -146,7 +146,7 @@ without the ERSAP pipeline.
 | `--recv-ip IP` | auto | IP address to receive on. |
 | `--recv-port N` | `19522` | UDP port to receive on. Give each receiver on the same host its own port. |
 | `--save DIR` | — | Write every batch to `DIR/event_<num>.dat`. Without it the receiver runs with `--nosave` and only counts. Each file is one batch (`--eventsize` MB), so this fills disks fast. |
-| `-- ...` | — | Everything after `--` is passed to `e2sar-root`, e.g. `-- --event-timeout 1000 --novalidate`. |
+| `-- ...` | — | Everything after `--` is passed to `e2sar-root`, e.g. `-- --event-timeout 1000 --novalidate`, or receive tuning from 0.1.3a14: `-- --recv-threads 4 --recv-bufsize-mb 64 --recvmmsg`. |
 
 For several data IDs (e.g. `start-gluex-multidata-sender.sh` feeds), run one
 receiver per data ID, each with its own `--recv-port`.

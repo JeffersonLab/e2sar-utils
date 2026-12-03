@@ -23,6 +23,10 @@
 #include <filesystem>
 #include <algorithm>
 #include <condition_variable>
+#include <deque>
+#include <map>
+#include <set>
+#include <fstream>
 #include <mutex>
 
 namespace po = boost::program_options;
@@ -205,10 +209,10 @@ static const int PIPE_MAX_RETRIES = 10000;
 
 bool parentReaderLoop(int pipe_read_fd, e2sar::Segmenter* seg, size_t file_idx,
                       uint32_t copies, InflightLimiter* limiter, SendCounters* counters) {
+    // The caller owns pipe_read_fd and closes it after this returns.
     auto fail = [&](const std::string& msg) {
         std::lock_guard<std::mutex> lock(cout_mutex);
         std::cerr << "[Pipe " << file_idx << "] " << msg << std::endl;
-        close(pipe_read_fd);
         return false;
     };
 
@@ -266,7 +270,6 @@ bool parentReaderLoop(int pipe_read_fd, e2sar::Segmenter* seg, size_t file_idx,
             counters->copies_queued.fetch_add(1);
         }
     }
-    close(pipe_read_fd);
     return true;
 }
 
@@ -368,6 +371,21 @@ void selectSendOptimizations(bool use_sendmmsg) {
     }
 }
 
+// Select E2SAR receive-side optimizations (--recvmmsg). Unlike sendmmsg this is opt-in, and
+// failing to get it is an error: the user asked for it explicitly. Must be called before
+// the Reassembler is created.
+bool selectRecvOptimizations(bool use_recvmmsg) {
+    if (!use_recvmmsg) return true;
+    std::vector<e2sar::Optimizations::Code> opts{e2sar::Optimizations::Code::recvmmsg};
+    auto res = e2sar::Optimizations::select(opts);
+    if (res.has_error()) {
+        std::cerr << "Error: unable to select recvmmsg optimization ("
+                  << res.error().message() << ")" << std::endl;
+        return false;
+    }
+    return true;
+}
+
 static std::string selectedOptimizationsString() {
     auto opts = e2sar::Optimizations::selectedAsStrings();
     if (opts.empty()) return "none";
@@ -463,7 +481,9 @@ std::unique_ptr<e2sar::Reassembler> initializeReassembler(
     size_t num_threads,
     int event_timeout_ms,
     bool withCP,
-    bool validateCert) {
+    bool validateCert,
+    size_t rcv_bufsize_mb,
+    unsigned int rcv_batch) {
 
     std::cout << "\nInitializing E2SAR Reassembler..." << std::endl;
 
@@ -481,6 +501,12 @@ std::unique_ptr<e2sar::Reassembler> initializeReassembler(
     rflags.useCP = withCP;
     rflags.eventTimeout_ms = event_timeout_ms;
     rflags.validateCert = validateCert;
+    // Per-socket receive buffer. E2SAR's default is 3 MB, which unpaced senders overrun:
+    // bursts of 85-90k packets/s filled it every second in the LB sweep (phase 2). The
+    // kernel caps SO_RCVBUF at net.core.rmem_max, and E2SAR refuses to open the socket if
+    // it gets less than it asked for, so check before registering with the LB.
+    rflags.rcvSocketBufSize = static_cast<int>(rcv_bufsize_mb * 1024 * 1024);
+    rflags.rcvIovecSize = rcv_batch;
 
     std::unique_ptr<e2sar::Reassembler> reassembler;
     try {
@@ -525,6 +551,11 @@ std::unique_ptr<e2sar::Reassembler> initializeReassembler(
 
     std::cout << "Reassembler started successfully" << std::endl;
     std::cout << "  Batch reassembly timeout: " << event_timeout_ms << " ms" << std::endl;
+    std::cout << "  Socket receive buffer: " << rcv_bufsize_mb << " MB" << std::endl;
+    std::cout << "  Optimizations: " << selectedOptimizationsString();
+    if (e2sar::Optimizations::isSelected(e2sar::Optimizations::Code::recvmmsg))
+        std::cout << " (" << rcv_batch << " packets per call)";
+    std::cout << std::endl;
     std::cout << "  Receive threads: " << num_threads << std::endl;
 
     return reassembler;
@@ -678,6 +709,13 @@ CommandLineArgs parseArgs(int argc, char* argv[]) {
          "IP address for receiver to listen on (optional; auto-detected if omitted)")
         ("recv-port", po::value<uint16_t>(&args.recv_port)->default_value(19522),
          "Starting UDP port for receiver (default: 19522)")
+        ("recv-bufsize-mb", po::value<size_t>(&args.recv_bufsize_mb)->default_value(3),
+         "Receiver: socket receive buffer per UDP port in MB (default: 3; must not exceed "
+         "net.core.rmem_max)")
+        ("recvmmsg", po::bool_switch(&args.use_recvmmsg)->default_value(false),
+         "Receiver: use the recvmmsg optimization (many packets per system call)")
+        ("recv-batch", po::value<unsigned int>(&args.recv_batch)->default_value(100),
+         "Receiver: packets per recvmmsg call (default: 100; with --recvmmsg)")
         ("recv-threads", po::value<size_t>(&args.recv_threads)->default_value(1),
          "Number of receiver threads (default: 1)")
         ("output-pattern,o", po::value<std::string>(&args.output_pattern)->default_value("event_{:08d}.dat"),
@@ -867,7 +905,18 @@ CommandLineArgs parseArgs(int argc, char* argv[]) {
                 throw std::runtime_error("--uri is required when --recv is enabled");
             if (args.event_timeout_ms <= 0)
                 throw std::runtime_error("--event-timeout must be greater than 0");
+            // SO_RCVBUF is an int: keep it well inside that.
+            if (args.recv_bufsize_mb == 0 || args.recv_bufsize_mb > 1024)
+                throw std::runtime_error("--recv-bufsize-mb must be between 1 and 1024");
+            if (args.recv_batch == 0 || args.recv_batch > 1024)
+                throw std::runtime_error("--recv-batch must be between 1 and 1024 (IOV_MAX)");
         }
+        const bool recv_tuning_given = !vm["recv-bufsize-mb"].defaulted()
+            || vm["recvmmsg"].as<bool>() || !vm["recv-batch"].defaulted();
+        if (recv_tuning_given && !args.recv_data)
+            throw std::runtime_error("--recv-bufsize-mb, --recvmmsg and --recv-batch require --recv");
+        if (!vm["recv-batch"].defaulted() && !vm["recvmmsg"].as<bool>())
+            throw std::runtime_error("--recv-batch requires --recvmmsg");
 
         if (!args.send_data && !args.recv_data) {
             if (args.tree_name.empty())
@@ -900,10 +949,30 @@ int main(int argc, char* argv[]) {
         if (args.recv_data) {
             signal(SIGINT, signalHandler);
 
+            // Check the socket buffer against the kernel limit before registering with the
+            // LB: E2SAR fails openAndStart() if the kernel caps SO_RCVBUF below the request,
+            // and by then the worker is already registered.
+            {
+                std::ifstream f("/proc/sys/net/core/rmem_max");
+                long long rmem_max = 0;
+                if (f >> rmem_max) {
+                    const long long want = static_cast<long long>(args.recv_bufsize_mb) * 1024 * 1024;
+                    if (want > rmem_max) {
+                        std::cerr << "Error: --recv-bufsize-mb " << args.recv_bufsize_mb
+                                  << " exceeds net.core.rmem_max (" << rmem_max / (1024 * 1024)
+                                  << " MB); raise the sysctl or lower the option" << std::endl;
+                        return 1;
+                    }
+                }
+            }
+            if (!selectRecvOptimizations(args.use_recvmmsg))
+                return 1;
+
             auto reassembler = initializeReassembler(
                 args.ejfat_uri, args.recv_ip, args.recv_port,
                 args.recv_threads, args.event_timeout_ms,
-                args.withCP, args.validate);
+                args.withCP, args.validate,
+                args.recv_bufsize_mb, args.recv_batch);
 
             if (!reassembler) {
                 std::cerr << "Failed to initialize E2SAR reassembler" << std::endl;
@@ -968,89 +1037,154 @@ int main(int argc, char* argv[]) {
             auto send_start_ = boost::chrono::high_resolution_clock::now();
             SendReporter reporter(counters, limiter, *segmenter, args.report_interval_s);
 
-            for (size_t batch_start = 0; batch_start < total_files; ) {
-                const size_t batch_end = std::min(batch_start + N, total_files);
-                std::cout << "\nBatch [" << batch_start + 1 << ".." << batch_end
-                          << "] of " << total_files << " file(s)..." << std::endl;
+            // Work queue: keep up to N files in flight and start the next file as soon as
+            // any reader finishes. (The old scheme ran rounds of N and waited for the whole
+            // round, so every round lasted as long as its largest file; with corpus files
+            // differing up to 4x in size, about half the readers sat idle. LB sweep phase 3.)
+            //
+            // Each file gets a child process (ROOT reading) writing to a pipe, and a parent
+            // thread (parentReaderLoop) queuing its batches to the Segmenter. The thread
+            // posts its file index to `done` when its pipe hits end-of-stream or fails; the
+            // main thread then reaps that child and launches the next file. At most N pipes
+            // and N children exist at any time, so FDs and PIDs never accumulate.
+            struct Slot {
+                pid_t             pid;
+                std::future<bool> reader;
+            };
+            // Read ends of pipes the parent still holds (one per active file). A new child
+            // closes them all so it doesn't keep other files' pipes open. Guarded by
+            // open_fds_mtx because reader threads close and remove their own fd.
+            std::set<int>           open_read_fds;
+            std::mutex              open_fds_mtx;
+            std::map<size_t, Slot>  active;      // file index -> running child + thread
+            std::mutex              done_mtx;
+            std::condition_variable done_cv;
+            std::deque<size_t>      done;        // file indices whose reader thread returned
 
-                // Local vectors: go out of scope at end of batch → no FD/PID accumulation.
-                std::vector<int>   pipe_read_fds;
-                std::vector<pid_t> child_pids;
+            auto launch = [&](size_t i) -> bool {
+                int fds[2];
+                int prc;
+                {
+                    std::lock_guard<std::mutex> fds_lock(open_fds_mtx);
+                    prc = pipe(fds);
+                }
+                if (prc < 0) {
+                    std::cerr << "pipe() failed: " << strerror(errno) << std::endl;
+                    return false;
+                }
 
-                for (size_t i = batch_start; i < batch_end; ++i) {
-                    int fds[2];
-                    if (pipe(fds) < 0) {
-                        std::cerr << "pipe() failed: " << strerror(errno) << std::endl;
-                        return 1;
-                    }
+                // Hold cout_mutex across fork(). The goodput reporter thread takes it to
+                // print; if it held it at the moment of fork(), the child would inherit a
+                // locked mutex (with no thread left to unlock it) and hang on its first
+                // thread_print(). Holding it here gives the child an unlocked copy, since
+                // the lock_guard unlocks it in both processes.
+                // open_fds_mtx is held too, so a reader thread can't be halfway through
+                // updating open_read_fds when the child copies it.
+                pid_t pid;
+                {
+                    std::lock_guard<std::mutex> fds_lock(open_fds_mtx);
+                    std::lock_guard<std::mutex> fork_lock(cout_mutex);
+                    pid = fork();
+                }
+                if (pid < 0) {
+                    std::cerr << "fork() failed: " << strerror(errno) << std::endl;
+                    close(fds[0]); close(fds[1]);
+                    return false;
+                }
 
-                    // Hold cout_mutex across fork(). The goodput reporter thread takes it to
-                    // print; if it held it at the moment of fork(), the child would inherit a
-                    // locked mutex (with no thread left to unlock it) and hang on its first
-                    // thread_print(). Holding it here gives the child an unlocked copy, since
-                    // the lock_guard unlocks it in both processes.
-                    pid_t pid;
-                    {
-                        std::lock_guard<std::mutex> fork_lock(cout_mutex);
-                        pid = fork();
-                    }
-                    if (pid < 0) {
-                        std::cerr << "fork() failed: " << strerror(errno) << std::endl;
-                        return 1;
-                    }
+                if (pid == 0) {
+                    // child: close the other files' pipe read ends (inherited) and its own
+                    // read end. The parent never holds other pipes' write ends. No lock
+                    // here: only this thread exists in the child, and fork() happened
+                    // under open_fds_mtx (above), so the set is consistent.
+                    for (int rfd : open_read_fds) close(rfd);
+                    close(fds[0]);
+                    std::unique_ptr<RootFileProcessor> proc;
+                    if (args.use_toy)
+                        proc = std::make_unique<ToyFileProcessor>(args, nullptr, i, fds[1]);
+                    else
+                        proc = std::make_unique<GluexFileProcessor>(args, nullptr, i, fds[1]);
 
-                    if (pid == 0) {
-                        // child: close all read ends accumulated so far, then own read end
-                        for (int rfd : pipe_read_fds) close(rfd);
-                        close(fds[0]);
-
-                        std::unique_ptr<RootFileProcessor> proc;
-                        if (args.use_toy)
-                            proc = std::make_unique<ToyFileProcessor>(args, nullptr, i, fds[1]);
-                        else
-                            proc = std::make_unique<GluexFileProcessor>(args, nullptr, i, fds[1]);
-
-                        bool ok = proc->process(args.file_paths[i], args.tree_name);
-                        close(fds[1]);
-                        _exit(ok ? 0 : 1);
-                    }
-
-                    // parent: discard write end immediately; keep read end
+                    bool ok = proc->process(args.file_paths[i], args.tree_name);
                     close(fds[1]);
-                    pipe_read_fds.push_back(fds[0]);
-                    child_pids.push_back(pid);
+                    _exit(ok ? 0 : 1);
+                }
+
+                // parent: discard the write end immediately; the reader thread owns (and
+                // closes) the read end.
+                close(fds[1]);
+                {
+                    std::lock_guard<std::mutex> lock(cout_mutex);
                     std::cout << "  Process " << i << " (pid " << pid << "): "
                               << args.file_paths[i] << std::endl;
                 }
-                // Exactly (batch_end - batch_start) read FDs open in parent now.
-
-                // One reader thread per pipe; each thread closes its fd before returning.
-                std::vector<std::future<bool>> reader_futures;
-                for (size_t k = 0; k < pipe_read_fds.size(); ++k) {
-                    reader_futures.push_back(std::async(std::launch::async,
-                        parentReaderLoop, pipe_read_fds[k], segmenter.get(), batch_start + k,
-                        args.repeat, &limiter, &counters));
+                const int rfd = fds[0];
+                {
+                    std::lock_guard<std::mutex> fds_lock(open_fds_mtx);
+                    open_read_fds.insert(rfd);
                 }
-
-                std::cout << "Waiting for reader threads..." << std::endl;
-                for (size_t k = 0; k < reader_futures.size(); ++k) {
-                    if (reader_futures[k].get()) success_count++;
-                    else {
-                        failure_count++;
-                        std::cerr << "Reader thread " << (batch_start + k) << " failed" << std::endl;
+                Slot slot{pid, std::async(std::launch::async, [&, rfd, i]() {
+                    bool ok = parentReaderLoop(rfd, segmenter.get(), i, args.repeat,
+                                               &limiter, &counters);
+                    // Remove and close under open_fds_mtx, which fork() also holds: a child
+                    // then never sees a closed fd number in the set (pipe() could already
+                    // have reused it for the new child's own write end), and pipe() can't
+                    // hand out a number that is still in the set.
+                    {
+                        std::lock_guard<std::mutex> fds_lock(open_fds_mtx);
+                        open_read_fds.erase(rfd);
+                        close(rfd);
                     }
-                }
+                    {
+                        std::lock_guard<std::mutex> lk(done_mtx);
+                        done.push_back(i);
+                    }
+                    done_cv.notify_one();
+                    return ok;
+                })};
+                active.emplace(i, std::move(slot));
+                return true;
+            };
 
-                // Reap this batch's children.
-                for (size_t k = 0; k < child_pids.size(); ++k) {
-                    int status = 0;
-                    waitpid(child_pids[k], &status, 0);
-                    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
-                        std::cerr << "Child process " << (batch_start + k)
-                                  << " (pid " << child_pids[k] << ") reported failure" << std::endl;
+            auto finish = [&](size_t i) {
+                auto it = active.find(i);
+                if (it == active.end()) return;
+                if (it->second.reader.get()) success_count++;
+                else {
+                    failure_count++;
+                    std::cerr << "Reader thread " << i << " failed" << std::endl;
                 }
+                int status = 0;
+                waitpid(it->second.pid, &status, 0);
+                if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
+                    std::cerr << "Child process " << i << " (pid " << it->second.pid
+                              << ") reported failure" << std::endl;
+                active.erase(it);
+            };
 
-                batch_start = batch_end;
+            size_t next = 0;
+            bool launch_failed = false;
+            while (next < total_files || !active.empty()) {
+                // Fill free slots.
+                while (!launch_failed && next < total_files && active.size() < N) {
+                    if (!launch(next)) { launch_failed = true; break; }
+                    ++next;
+                }
+                if (active.empty()) break;   // only after a launch failure
+                // Wait for any reader to finish, then reap it.
+                size_t finished;
+                {
+                    std::unique_lock<std::mutex> lk(done_mtx);
+                    done_cv.wait(lk, [&] { return !done.empty(); });
+                    finished = done.front();
+                    done.pop_front();
+                }
+                finish(finished);
+            }
+            if (launch_failed) {
+                failure_count += static_cast<int>(total_files - next);
+                std::cerr << "Could not start " << (total_files - next)
+                          << " file(s) (pipe/fork failure); they were not sent" << std::endl;
             }
 
             // Blocks until the send queue is drained and every send callback has run.

@@ -2,7 +2,7 @@
 
 Date: 2026-12-01
 Branch: `feat/root-read-opt` (proposed, from `feat/repeat-sendmmsg`)
-Status: **tasks 1–8 done and tested on macOS (2026-12-01); task 9 image built locally, not pushed; task 10 (real LB) pending**
+Status: **tasks 1–9 done (merged to `main` in PR #28, image `0.1.3a13` pushed, 2026-12-01); task 10 (real LB) pending**
 
 ## Goal
 
@@ -316,9 +316,10 @@ Segmenter send pool (`--numsocks`) and the NIC, which is what task 9 of
       `--dry-run --repeat 3 --parallel 2` with 3 files gives 2 at a time, 3 copies, K = 4, 6 send
       sockets; no sendmmsg fallback warning. The Segmenter can't start inside colima
       (`wmem_max` 212992 < 3 MB, as before), so sending was not run in the image.
-- [ ] Push `ibaldin/e2sar-utils:0.1.3a13` to Docker Hub (user's go-ahead needed). Whether to push
-      `:latest` is the user's call, as before. Push **before** deploying the updated start
-      scripts: they are pinned to `0.1.3a13`, and `0.1.3a12` rejects `--repeat` with `--parallel`.
+- [x] Push `ibaldin/e2sar-utils:0.1.3a13` to Docker Hub (done by the user, 2026-12-01; registry
+      digest `sha256:e36f7a7e…`, linux/amd64, same as the local build). `:latest` on Docker Hub
+      was not updated and still points to an image from 2026-07-22. The start scripts are pinned
+      to `0.1.3a13`.
 
 ### 10. Validation on the real LB (user-run)
 
@@ -328,7 +329,7 @@ Segmenter send pool (`--numsocks`) and the NIC, which is what task 9 of
 
 ## Implementation results (2026-12-01)
 
-Branch `feat/root-read-opt` (from `feat/repeat-sendmmsg` at `becce53`), not committed. Built and
+Branch `feat/root-read-opt`, commit `f9e4dc7`, merged to `main` in PR #28 (`ee44daa`). Built and
 tested natively on macOS (Apple M2 Max, ROOT 6.40.04, E2SAR 0.4.0rc1). The "before" binary is the
 `becce53` build, kept in `tmp/bench/before/` (untracked).
 

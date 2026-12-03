@@ -1,0 +1,58 @@
+# LB parameter sweep configuration (specs/12-03-26-parameter-sweep-test.md).
+# Copy to tests/lb_sweep/sweep.conf (git-ignored) and fill in. Sourced by run_point.sh.
+
+# --- Hosts (ssh destinations; ~/.ssh/config aliases are fine) -------------------------
+SENDER_HOST="ejfat-fs"
+SENDER_SSH_OPTS=""                          # extra ssh options for the sender (word-split)
+# The sender uses your own ssh config as is (e.g. ProxyJump plus a shared ControlMaster
+# that you authenticated once). Set to true to give it a runner-owned master instead.
+SENDER_OWN_MUX=false
+# A specific login node, so every session lands on the same node. Individual login nodes
+# are not reachable from outside NERSC (loginNN.chn.perlmutter.nersc.gov resolves to an
+# internal address and ssh to it hangs), and the perlmutter.nersc.gov front-end addresses
+# don't map to fixed nodes. So: jump through the round-robin to the node's internal name.
+# Inside the cluster, login-node-to-login-node ssh needs no extra keys. Pick a node whose
+# /images (podman-hpc local storage) is not full: 'df -h /images' (login15 was at 100% on
+# 2026-12-03 and could not run any container).
+RECV_HOST="login26"
+# Extra ssh options for the receiver host (word-split). The ProxyCommand connects to
+# whichever login node the round-robin picks and forwards to RECV_HOST; HostKeyAlias keeps
+# a stable known_hosts entry for the pinned node.
+RECV_SSH_OPTS="-o User=<nersc_user> -o IdentityFile=~/.ssh/nersc -o IdentitiesOnly=yes -o HostKeyAlias=login26.chn.perlmutter.nersc.gov -o LogLevel=QUIET"
+RECV_PROXY="ssh -o BatchMode=yes -o LogLevel=QUIET perlmutter.nersc.gov -W %h:%p"
+
+# --- Load balancer --------------------------------------------------------------------
+# File on THIS machine holding the instance URI (one line: ejfats://<token>@...).
+# Keep it outside the repo or git-ignored; it is never copied into logs.
+EJFAT_URI_FILE="$HOME/.config/e2sar-sweep/lb2.uri"
+DATA_ID=1
+
+# --- Image ----------------------------------------------------------------------------
+IMAGE="docker.io/ibaldin/e2sar-utils:0.1.3a13"
+
+# --- Sender host ----------------------------------------------------------------------
+SENDER_DATA_DIR="/nvme/haidis/gluex/eta3pi_trees/data2017"
+SENDER_WORK_DIR="/tmp/e2sar-sweep"          # sampler script + per-run scratch on ejfat-fs
+SENDER_IFACE=""                             # interface toward the LB data address (phase 0)
+SENDER_PODMAN="podman"
+
+# --- Receiver host --------------------------------------------------------------------
+RECV_WORK_DIR='$SCRATCH/e2sar-sweep'        # expanded on the receiver host
+RECV_IFACE=""                               # data-facing interface (phase 0)
+RECV_IP=""                                  # receive IP; empty = e2sar-root auto-detects
+RECV_PODMAN="podman-hpc"
+# Separator between image and command for RECV_PODMAN. Default: "--" for podman-hpc (it
+# otherwise parses the command's options as its own), nothing for plain podman.
+#RECV_RUN_SEP="--"
+
+# --- Extra flags ----------------------------------------------------------------------
+# lbadm flags for the LB status checks (run on the receiver host). The Perlmutter sbatch
+# scripts use "-4 -v" (IPv4 control-plane address, no certificate validation).
+LBADM_FLAGS="-4 -v"
+# Extra e2sar-root options, appended as is (e.g. "--novalidate" if certificate
+# validation fails from the login node; phase 0 checks this).
+RECV_EXTRA_OPTS=""
+SEND_EXTRA_OPTS=""
+
+# --- Local output ---------------------------------------------------------------------
+LOCAL_OUT_DIR="tmp/sweep"                   # per-run directories + results.csv

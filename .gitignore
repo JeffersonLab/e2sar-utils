@@ -67,3 +67,8 @@ docs/latex/
 # Ignore data 
 dalitz_toy_data_*
 gluex
+# LB parameter sweep: local config (hosts, URI file path)
+tests/lb_sweep/sweep.conf
+
+# Claude Code local settings and per-site copies (may hold API tokens)
+.claude/settings.local.json*
