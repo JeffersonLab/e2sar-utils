@@ -403,8 +403,10 @@ The three corpora:
   measured.
 - **Extrapolated:** these rates are extrapolated from the measured single-process runs. Three
   `e2sar-root` processes running together (Option A) were not tested.
-- **Stopping:** `touch /tmp/stop-e2sar-multi-loop-<lbid>` ends the loop after the current pass;
-  `./stop-gluex-multidata-sender.sh --lbid <lbid>` stops it immediately.
+- **Load balancer:** the commands use the production load balancer (`--lbid 1`). The sweep was
+  measured on the testing load balancer (LB 2), so rates and loss on LB 1 may differ.
+- **Stopping:** `touch /tmp/stop-e2sar-multi-loop-1` ends the loop after the current pass;
+  `./stop-gluex-multidata-sender.sh --lbid 1` stops it immediately.
 - **Other rates and feeds:** for other combinations, see the general multidata tables in
   section 3.1.
 
@@ -415,7 +417,7 @@ rate. The script applies the same `--parallel` and `--repeat` to every feed. Rep
 the `--repeat` value for your target rate from the table.
 
 ```bash
-./start-gluex-multidata-sender.sh --lbid 2 --at-once \
+./start-gluex-multidata-sender.sh --lbid 1 --at-once \
     -f /nvme/haidis/gluex/eta3pi_trees/data2017:1 \
     -f /nvme/haidis/gluex/eta3pi_trees/data2018F:2 \
     -f /nvme/haidis/gluex/eta3pi_trees/data2018S:3 \
@@ -449,7 +451,7 @@ sent, then moves to the next. Only one data ID is active at any moment. Replace 
 with the `--parallel` and `--repeat` values for your target rate from the table.
 
 ```bash
-./start-gluex-multidata-sender.sh --lbid 2 --sequential \
+./start-gluex-multidata-sender.sh --lbid 1 --sequential \
     -f /nvme/haidis/gluex/eta3pi_trees/data2017:1 \
     -f /nvme/haidis/gluex/eta3pi_trees/data2018F:2 \
     -f /nvme/haidis/gluex/eta3pi_trees/data2018S:3 \
