@@ -480,6 +480,34 @@ Pass: loss ≤ 0.01% and no `RcvbufErrors` growth. If the buffer + recvmmsg runs
 gate becomes "one login node is enough", with those receiver options as the default for phases
 3–9 (via `RECV_EXTRA_OPTS` in `sweep.conf`). Otherwise, escalate to Slurm.
 
+### Phase 2d results (2026-12-03, image 0.1.3a14)
+
+Same unpaced load as phase 2a: P=2, N=8, 16 files, no rate cap, about 4.4 Gbps average,
+bursts to 6.5 Gbps / 89k packets/s.
+
+| Run | T | Buffer | recvmmsg | Sent / received | Loss | Receiver `RcvbufErrors` | Steady goodput | Receive threads (user/sys %) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `p2a-probe-P2N8-T4` (phase 2) | 4 | 3 MB | no | 26,912 / 24,293 | 9.7% | 75,988 | 4.35 | about 32/67 each |
+| `p2c-probe-P2N8-T8` (phase 2) | 8 | 3 MB | no | 26,912 / 26,554 | 1.3% | 9,633 | 4.37 | — |
+| `p2d-T4-b64` | 4 | 64 MB | no | 26,912 / 26,912 | **0** | **0** | 4.25 | 31/68 each |
+| `p2d-T4-b64-mm` | 4 | 64 MB | yes (100) | 26,912 / 26,912 | **0** | **0** | 4.35 | 31/68 each |
+
+- **The 64 MB socket buffer alone removes the loss.** The bursts are the same as in phase 2a
+  (6.46 Gbps / 89.5k pkt/s peak), and there were 0 drops in all 36 seconds.
+- **recvmmsg made no measurable difference** at this load. Loss and CPU are the same,
+  because the receive threads spin regardless (E2SAR `select()` timeout bug).
+  It does no harm, so it stays on as the receiver default.
+- `p2d-T4-b256-mm` and `p2d-T8-b64-mm` are not needed: the first combination passed.
+
+**Gate decision (revised):** one login node (login26, T=4, `--recv-bufsize-mb 64 --recvmmsg`)
+receives everything this sender produced so far, unpaced, with no loss. No escalation to Slurm.
+Phases 3–9 use these receiver settings (`RECV_EXTRA_OPTS="--recv-bufsize-mb 64 --recvmmsg"`,
+T=4). Watch `RcvbufErrors` and receiver rx as the sender rate rises. If loss reappears above
+about 6.5 Gbps bursts, re-check with T=8 or a bigger buffer before escalating.
+
+**Production note:** receivers fed by an unpaced sender should run with a larger
+`--recv-bufsize-mb` (64 here). The `start-gluex-receiver.sh` script passes it after `--`.
+
 ## Results
 
 (To be filled in during T4.)
