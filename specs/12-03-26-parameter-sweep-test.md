@@ -586,6 +586,37 @@ Rates are steady goodput in Gbps. There was no loss and no `RcvbufErrors` in any
   samples, so reading is still the limit, not sending.
 - **The receiver kept up with no loss at 5.64 Gbps** (T=4, 64 MB buffers).
 
+### Phase 4 results (2026-12-03): copy fan-out
+
+P=1, 10 files (2.1 GB of event data read once), N copies, numsocks default `max(4, N)`, K=4,
+unlimited rate. Receiver on login26: T=4, 64 MB buffers, recvmmsg.
+
+| N | Send sockets | Sent | Received | Steady goodput | Sender tx | Receiver rx (pkts/s) | Sender CPU (cores) | Parent (send) cores |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 (`p3b-P1`) | 4 | 2,048 | 2,048 | 0.38 | 0.38 | 0.43 (6.6k) | 2.3 | 1.06 |
+| 2 | 4 | 4,096 | 4,096 | 0.77 | 0.78 | 0.80 (12k) | 2.4 | 1.11 |
+| 4 | 4 | 8,192 | 8,192 | 1.54 | 1.57 | 1.59 (22k) | 2.6 | 1.26 |
+| 8 | 8 | 16,384 | 16,384 | 2.97 | 3.07 | 3.09 (43k) | 3.0 | 1.60 |
+| 16 | 16 | 32,768 | 32,768 | 6.11 | 6.19 | 6.25 (85k) | 3.9 | 2.24 |
+| 32 | 32 | 65,536 | 65,535 | **11.81** | 12.22 | 12.36 (166k) | 6.3 | 3.47 |
+
+Rates in Gbps.
+
+- **Rate grows linearly with N up to 32, still limited by the one reader.** Goodput = N × 0.37,
+  `in flight` was ≤ 1 for 100% of samples, and the reader stayed at about 0.7 cores the whole
+  way. The send side never limited, and N_knee was not reached by N=32.
+- **The send side is cheap:** 12.2 Gbps on the wire for 3.5 parent cores (one of them the idle
+  dispatcher spin) plus 0.7 reader cores, 6.3 cores in total, with no `Send errors` and no
+  `SndbufErrors`. That's about 2 Gbps per send core.
+- **One receiver handled 12.4 Gbps** (166k pkts/s, peak 12.9 Gbps / 179k pkts/s) with
+  T=4 and 64 MB buffers. It lost 1 of 65,536 batches (0.0015%, under the 0.01% threshold).
+  That batch arrived with 89 of about 115 fragments, while `RcvbufErrors`, NIC `rx_drop` and UDP
+  `InErrors` were all 0 on both hosts. So the 26 missing fragments were lost **between the
+  hosts** (the ESnet/LB path), not in either host. Receiver CPU was about 4 cores (4 spinning
+  receive threads) of the 32-core cap.
+- **Next:** extend the fan-out to N=64 (and 128) to find where the send side or receiver gives
+  out. Phase 5 then varies send threads at that knee.
+
 ## Results
 
 (To be filled in during T4.)
