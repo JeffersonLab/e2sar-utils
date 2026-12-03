@@ -639,6 +639,24 @@ Rates in Gbps.
   are T=8 (more receive threads and ports on login26: 4 of the 32-core cap are in use), or
   Slurm receivers.
 
+**N=64 with T=8 (`p4-N64-T8`, user chose "try T=8 first"):**
+
+| T | Sent | Received | Loss | Steady goodput | Receiver rx (median / max) | `RcvbufErrors` | Receiver cores | Receive threads (u/s %) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 4 (`p4-N64`) | 131,072 | 130,272 | 0.61% | 24.42 | 24.7 / 25.9 | 49,078 | 3.9 | about 23/76 each, saturated |
+| 8 | 131,072 | 131,058 | **0.011%** | 22.81 | 23.5 / 25.4 | **0** | 8.1 | about 28/71 each |
+
+- **T=8 removes the receiver bottleneck:** 0 `RcvbufErrors`, 0 UDP `InErrors`, 0 NIC drops at
+  23.5 Gbps / 320k pkts/s. Receiver CPU is 8.1 of the 32-core cap.
+- **The remaining 14 lost batches (0.011%) are path loss, not receiver loss.** They arrived
+  partially (median 99 of about 115 fragments), with no drop counter rising on either host. It's
+  the same signature as the single loss at N=32, at about the same rate per packet sent
+  (1 in 65k batches at 12 Gbps; 14 in 131k at 23.5 Gbps). It sits right at the 0.01% threshold.
+- Goodput is slightly lower (22.8 vs 24.4) only because of read-rate variance in this run.
+  `in flight` was still ≤ 1, so it was read-limited.
+
+## Results
+
 ## Results
 
 (To be filled in during T4.)
