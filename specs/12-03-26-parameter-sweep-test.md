@@ -655,7 +655,36 @@ Rates in Gbps.
 - Goodput is slightly lower (22.8 vs 24.4) only because of read-rate variance in this run.
   `in flight` was still ≤ 1, so it was read-limited.
 
-## Results
+**Loss threshold (user decision, 2026-12-03): 0.02%,** with loss attributed by `parse_runs.py`:
+- `host_drops` sums the drop counters on both hosts: receiver `RcvbufErrors`/`InErrors`/`rx_drop`/
+  `Enqueue loss`, sender `SndbufErrors`/`tx_drop`.
+- `path_loss_batches` counts lost batches when `host_drops` is 0.
+- Receiver health is judged by `host_drops`, not by the loss fraction.
+
+**N=128 with T=16 (`p4-N128-T16`): about 45 Gbps from one reader; now the path loses packets.**
+
+| N | T | Send sockets | Sent | Received | Batch loss | Steady goodput | Sender tx (pkts/s) | Packets tx → rx (missing) | Host drops | Sender CPU (parent) | Receiver cores |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 32 | 4 | 32 | 65,536 | 65,535 | 0.0015% | 11.81 | 12.2 (165k) | 7,721,958 → 7,721,483 (475, 0.006%) | 0 | 6.3 (3.5) | 4.1 |
+| 64 | 8 | 64 | 131,072 | 131,058 | 0.011% | 22.81 | 23.5 (320k) | 15,442,991 → 15,442,477 (514, 0.003%) | 0 | — | 8.1 |
+| 128 | 16 | 128 | 262,144 | 260,650 | **0.57%** | **44.55** | 45.5 (629k) | 30,885,611 → 30,838,171 (**47,440, 0.15%**) | **0** | 19.1 (12.9) | 16.0 |
+
+- **The sender delivered 45.5 Gbps on the wire from a single reader** (0.5 cores), with 12.9
+  parent cores for 128 send threads, and no `Send errors`, `SndbufErrors` or `tx_drop`.
+  `in flight` was ≤ 1 throughout, so it was still read-limited. E2SAR's 128-socket cap is
+  reached, so N=128 is the end of the fan-out with P=1.
+- **The receiver (T=16, 64 MB, recvmmsg) took 46 Gbps / 631k pkts/s with zero host drops**:
+  no `RcvbufErrors`, `InErrors` or `rx_drop`, and no `Enqueue loss`. It used 16 cores of the 32-core cap.
+- **Missing packets jump at 45 Gbps.** 0.15% of packets never reached login26, against
+  0.003–0.006% at 12–24 Gbps. Neither host's counters account for them, so they were dropped
+  between the hosts (ESnet path, LB FPGA, or the NERSC ingress). Each lost packet takes its whole
+  batch with it (1 MB, about 115 fragments), so 0.15% packet loss becomes 0.57% batch loss. The
+  losses are spread evenly over the run (117–206 per 10% of the run), so this is sustained, not
+  a burst at start-up.
+- **The practical single-sender, single-receiver ceiling on this path is therefore about 24 Gbps
+  of goodput** (N=64, T=8: 0.011% loss, within 0.02%). The sender and the receiver can each do
+  at least 45 Gbps. Above about 25 Gbps the path loses packets at a rate no host setting
+  can fix. That's worth raising with ESnet (LB 2 data-plane capacity, NERSC ingress).
 
 ## Results
 
