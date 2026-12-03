@@ -508,6 +508,48 @@ about 6.5 Gbps bursts, re-check with T=8 or a bigger buffer before escalating.
 **Production note:** receivers fed by an unpaced sender should run with a larger
 `--recv-bufsize-mb` (64 here). The `start-gluex-receiver.sh` script passes it after `--`.
 
+### Phase 3 results (2026-12-03): reader scaling
+
+N=1, unlimited rate, B=1 MB, T=4 with `--recv-bufsize-mb 64 --recvmmsg`. Runs shortened to
+about 45 s of expected data (steady-state measurement, agreed with the user). The ZFS ARC on
+ejfat-fs (541 GB) holds the whole corpus (148 GB on disk), so all reads were warm.
+
+| Run | P | Files | Sent = received | Loss | Steady goodput | Sender tx | Sender CPU (cores) | Reader cores (median / max) | `in flight` ≤ 1 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `p3-P1` | 1 | 10 | 2,048 | 0 | 0.38 | 0.39 | 2.3 | 1.0 / 1.0 | 100% |
+| `p3-P2` | 2 | 24 | 4,443 | 0 | 0.53 | 0.56 | 2.9 | 1.0 / 2.0 | 97% |
+| `p3-P4` | 4 | 44 | 8,258 | 0 | 0.94 | 0.95 | 4.0 | 2.0 / 3.9 | 94% |
+| `p3-P8` | 8 | 104 | 17,039 | 0 | 1.62 | 1.81 | 6.4 | 4.0 / 7.8 | 90% |
+| `p3-P16` | 16 | 192 | 31,921 | 0 | 3.67 | 3.68 | 11.7 | 7.9 / 14.3 | 70% |
+
+Rates in Gbps. There was no loss and no buffer error anywhere (one stray `RcvbufErrors` at P=4).
+
+**Finding: the round scheduling wastes about half of the readers.**
+- `e2sar-root --parallel P` forks P readers, waits for all P to finish, then forks the next P
+  (`bin/e2sar_root.cpp`, the rounds loop). Corpus files differ in size by up to 4× (206–885 MB in
+  the first 8 files), so each round lasts as long as its largest file. Readers that finish
+  early sit idle.
+- In the samples, P readers are alive at all times, but the median reader CPU is only P/2
+  cores. For example, in `p3-P4` round 1 the four readers used 98%, 64%, 56% and 38% of the
+  round's 6.4 s.
+- A model using the actual file sizes and a 0.36 Gbps per-reader rate reproduces the measured
+  rates:
+
+  | P | Model, rounds (as now) | Model, work queue | Measured |
+  | --- | --- | --- | --- |
+  | 2 | 0.55 | 0.68 | 0.53 |
+  | 4 | 0.93 | 1.35 | 0.94 |
+  | 8 | 1.71 | 2.73 | 1.62 |
+  | 16 | 3.51 | 5.41 | 3.67 |
+
+- Replacing the rounds with a **work queue** would give about +45% at P=4 and about +60% at P=8–16
+  on this corpus, for the same CPU. A work queue starts the next file as soon as any reader is
+  free, keeping at most P children alive.
+- Otherwise, scaling is linear in useful reader-cores, at about 0.36 Gbps each. Sender CPU at
+  P=16 is 11.7 cores (8 readers busy, 1 dispatcher spinning, the rest send threads) of 128.
+  The 100 GbE NIC was at 3.7%.
+- `in flight` stayed low (70–100% of samples at ≤ 1): reading limits the sender, not sending.
+
 ## Results
 
 (To be filled in during T4.)
