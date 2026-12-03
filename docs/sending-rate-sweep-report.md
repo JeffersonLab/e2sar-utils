@@ -1,0 +1,251 @@
+# Sending-rate sweep: results and recommended settings
+
+Date: 2026-12-03
+Path: ejfat-fs (JLab sender) → ESnet EJFAT load balancer, LB 2 (`lb/334`) → one Perlmutter login
+node (login26) as receiver.
+Software: `e2sar-utils` images 0.1.3a13–0.1.3a15, all built on E2SAR 0.4.0rc1.
+Plan and raw notes: [`specs/12-03-26-parameter-sweep-test.md`](../specs/12-03-26-parameter-sweep-test.md).
+Tooling: [`tests/lb_sweep/`](../tests/lb_sweep/README.md).
+Per-run data is in `tmp/sweep/`, which is untracked.
+
+## Summary
+
+- **One sender produced 45.5 Gbps on the wire** (44.6 Gbps of payload) from a single GlueX
+  reader, sending each batch 128 times. It used 19 of ejfat-fs's 128 cores, with no send errors.
+- **One receiver took 46 Gbps (631k packets/s) with zero host drops.** It needed 16 receive
+  threads, a 64 MB socket buffer per port, and batched receive, on a login node limited to
+  32 cores per user.
+- **The network path between the two hosts is the real limit, at about 24 Gbps.** Above about
+  25 Gbps, 0.15% of packets go missing between ejfat-fs and login26. Neither host's drop
+  counters see them. Because each lost packet takes its whole 1 MB batch with it, this becomes
+  0.57% batch loss. At 24 Gbps and below, path loss is 0.003–0.006% of packets.
+- **Two code fixes came out of the sweep:**
+  - **Receive buffer (0.1.3a14):** the 3 MB default receive buffer overflowed on unpaced
+    bursts and lost up to 9.7% of batches. A larger buffer removed the loss completely.
+  - **Reader scheduling (0.1.3a15):** `--parallel` ran files in rounds and left about half the
+    readers idle. A work queue gave +40–79% more data from the same readers.
+- **Reading ROOT files limits the sender, not sending.** One reader on ejfat-fs yields about
+  0.36 Gbps of event data. Reaching 24 Gbps therefore needs about 64 readers' worth of data:
+  64 readers, or fewer readers with each batch sent several times (`--repeat`).
+
+## 1. Results
+
+Rates are in Gbps. **Goodput** is event payload actually sent, the steady-state median of the
+sender's `[Send]` lines. **Wire** is NIC bytes, which include headers. **Loss** is batches sent
+but not received.
+
+### 1.1 Single reader, one copy (phase 1)
+
+| Run | Rate cap | Files | Batches sent / received | Loss | Goodput |
+| --- | --- | --- | --- | --- | --- |
+| Smoke test | 0.5 | 4 | 925 / 925 | 0 | 0.37 |
+| Baseline | none | 4 | 925 / 925 | 0 | 0.365 |
+
+One reader on ejfat-fs produces **about 0.36 Gbps**. It is CPU-bound: EPYC 7763 at a fixed
+2.45 GHz, with the files in memory. The same file reads 2.5× faster on an Apple M2 Max.
+
+### 1.2 Receiver capacity (phase 2)
+
+Sender: 2 readers, 8 copies each, 1 MB batches.
+
+| Rate cap | 1 receive thread | 4 receive threads | 8 receive threads |
+| --- | --- | --- | --- |
+| 1 | 0 | 0 | — |
+| 1.5 | 0.006% (1 batch) | 0.006% (1 batch) | — |
+| 2 | 0 | 0 | — |
+| 3 | 0.034% | 0 | — |
+| 4.5 | 0.023% | **0** | — |
+| none (4.4 average, 6.5 bursts), 3 MB buffer | — | **9.7%** | 1.3% |
+| none, **64 MB buffer** | — | **0** | — |
+| none, 64 MB buffer + recvmmsg | — | **0** | — |
+
+All of the loss came from UDP receive-buffer overflows (`RcvbufErrors`) on the receiver. An
+unpaced sender bursts at about 85–90k packets/s, which overruns E2SAR's 3 MB default buffer.
+Raising it to 64 MB removed every drop. Batched receive (`recvmmsg`) made no measurable
+difference at this rate.
+
+### 1.3 Reader scaling (phase 3): files read at a time
+
+Each batch is sent once, with no rate cap. Receiver: 4 threads, 64 MB buffer.
+
+| Files read at a time | Before the fix (rounds) | After the fix (work queue) | Gain | Sender CPU after (cores) | Loss |
+| --- | --- | --- | --- | --- | --- |
+| 1 | 0.38 | 0.38 | — | 2.3 | 0 |
+| 2 | 0.53 | 0.74 | +40% | 3.3 | 0 |
+| 4 | 0.94 | 1.47 | +56% | 5.4 | 0 |
+| 8 | 1.62 | 2.90 | +79% | 9.7 | 0 |
+| 16 | 3.67 | **5.64** | +54% | 17.9 | 0 |
+
+**Why rounds were slow:** with rounds, every group of files waited for its largest file, and the
+corpus files differ in size by up to 4×. The work queue (0.1.3a15) starts the next file as soon
+as any reader finishes.
+
+**What limits it now:** each busy reader produces about 0.35 Gbps and runs at about 96% CPU.
+The remaining gap from the ideal comes from small files and from the cost of starting each file.
+
+### 1.4 Copy fan-out (phase 4): one reader, each batch sent N times
+
+| Copies (N) | Send threads | Receive threads | Goodput | Wire, sender (packets/s) | Batches sent | Batch loss | Packets lost between hosts | Host drops | Sender CPU (send part) | Receiver CPU |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 | 4 | 4 | 0.38 | 0.38 (5k) | 2,048 | 0 | — | 0 | 2.3 (1.1) | 4.0 |
+| 2 | 4 | 4 | 0.77 | 0.78 (10k) | 4,096 | 0 | — | 0 | 2.4 (1.1) | — |
+| 4 | 4 | 4 | 1.54 | 1.57 (21k) | 8,192 | 0 | — | 0 | 2.6 (1.3) | — |
+| 8 | 8 | 4 | 2.97 | 3.07 (41k) | 16,384 | 0 | — | 0 | 3.0 (1.6) | — |
+| 16 | 16 | 4 | 6.11 | 6.19 (84k) | 32,768 | 0 | — | 0 | 3.9 (2.2) | — |
+| 32 | 32 | 4 | 11.81 | 12.2 (165k) | 65,536 | 0.0015% | 0.006% | 0 | 6.3 (3.5) | 4.1 |
+| 64 | 64 | 4 | 24.42 | 24.9 (334k) | 131,072 | **0.61%** | — | **49,078** | 11.6 (7.7) | 3.9 (saturated) |
+| 64 | 64 | **8** | 22.81 | 23.5 (320k) | 131,072 | **0.011%** | 0.003% | **0** | 8.6 (5.2) | 8.1 |
+| 128 | 128 | **16** | **44.55** | **45.5 (629k)** | 262,144 | 0.57% | **0.15%** | **0** | 19.1 (12.9) | 16.0 |
+
+- **Copies scale linearly:** each copy adds about 0.37 Gbps for almost no extra CPU (about
+  3 Gbps per sending core). Sending never became the bottleneck; even at N=128 the sender
+  was still waiting on the reader. 128 is E2SAR's maximum number of send threads, so N=128 is
+  the end of the fan-out with one reader.
+- **Each receive thread handles about 85–90k packets/s.** At 64 copies, 4 threads saturated
+  (about 76% of their time in the kernel) and dropped packets. With 8 threads there were no
+  drops at 23.5 Gbps, and with 16 threads none at 46 Gbps.
+- **The network path, not the hosts, loses packets at the top rate:**
+  - At 45 Gbps, 47,440 packets never reached login26, while every drop counter on both hosts
+    stayed at zero.
+  - The losses were spread evenly through the run.
+  - At 12–24 Gbps the path lost only 0.003–0.006% of packets.
+  - The likely places are the ESnet path, the LB FPGA, or NERSC's ingress. **Worth raising with
+    ESnet.**
+
+### 1.5 Practical ceiling on this path
+
+| Goal | Configuration | Goodput | Batch loss |
+| --- | --- | --- | --- |
+| Highest rate within the 0.02% loss threshold | 1 reader × 64 copies, 64 send threads, receiver with 8 threads and a 64 MB buffer | **22.8–24.4** | 0.011% (path) |
+| Highest rate, loss acceptable | 1 reader × 128 copies, 128 send threads, receiver with 16 threads and a 64 MB buffer | 44.6 | 0.57% (path) |
+| One copy of the data, maximum | 16 readers × 1 copy | 5.6 | 0 |
+
+The loss threshold was raised from 0.01% to 0.02% during the sweep (user decision), because
+the path alone loses about 0.01% at 24 Gbps.
+
+### 1.6 Issues found
+
+| Issue | Where | Effect | Status |
+| --- | --- | --- | --- |
+| 3 MB receive buffer overflows on unpaced bursts | E2SAR default `rcvSocketBufSize` | Up to 9.7% batch loss at about 4.4 Gbps | Fixed in e2sar-root 0.1.3a14 (`--recv-bufsize-mb`) |
+| `--parallel` rounds left about half the readers idle | e2sar-root | 35–45% lower send rate | Fixed in 0.1.3a15 (work queue) |
+| Receive thread busy-polls: the `select()` timeout is never reset | E2SAR Reassembler (0.3.2, 0.4.0rc1 and main) | Each receive thread uses a full core at any rate | Not fixed. Report upstream |
+| Segmenter dispatcher busy-polls when its queue is empty | E2SAR Segmenter | One sender core at 100% while sending | Not fixed. Report upstream |
+| Path loss above about 25 Gbps | ESnet / LB 2 / NERSC ingress | 0.15% of packets lost at 45 Gbps | Raise with ESnet |
+| login15 `/images` was 100% full, so podman-hpc failed there | NERSC login node | Use another login node | Report to NERSC if it persists |
+
+## 2. Does the pipeline need E2SAR 0.4.0rc1? (5–20 receiver nodes)
+
+### 2.1 What the production pipeline runs
+
+- **Receivers:** the HAIDIS Slurm job (`sbatch/haidis_slurm.sh`) runs ERSAP containers. Their
+  default E2SAR image is `docker.io/ibaldin/e2sar:0.3.1`, and you believe it's 0.3.2.
+  ERSAP receives through the Java bindings (`e2sar-java`, JNI). Those bindings expose the
+  socket buffer (`rcvSocketBufSize`), the port range (`portRange`) and the number of receive
+  threads, but **not** E2SAR 0.4's batched-receive setting (`rcvIovecSize`).
+- **Sender:** the sender (`e2sar-root`) is already on 0.4.0rc1. The wire format is the same in
+  both versions (identical LB and RE header versions), so a 0.4 sender works with 0.3.x
+  receivers.
+
+### 2.2 What 0.4.0rc1 changes on the receive side
+
+| Change in 0.4.0rc1 | Effect on receive throughput |
+| --- | --- |
+| Batched receive (`recvmmsg`, many packets per system call) | Our sweep saw no measurable gain: loss and CPU were the same at 4.4 Gbps on one node, because receive threads busy-poll either way. At most a modest per-thread gain. |
+| Socket-buffer size check (fails instead of silently getting less) | Doesn't change throughput, but prevents silently undersized buffers, which matters most for the setting we found. On 0.3.x a too-small kernel limit gives a smaller buffer without warning. |
+| Port ranges in the EJFAT URI; `withLBHeader` removed; send-queue size configurable | Not throughput-related for receivers |
+| Both versions still have the receive-thread busy-poll bug | No difference |
+
+### 2.3 Answer
+
+**Upgrading to 0.4.0rc1 is not what unlocks the maximum rate. The receive socket buffer is.**
+
+- **Per-node load is low with 5–20 nodes.** The load balancer spreads events across workers.
+  At the path's ceiling of about 24 Gbps, each node gets 4.8 Gbps with 5 nodes and 1.2 Gbps
+  with 20. Even at 45 Gbps it's 9 Gbps and 2.3 Gbps.
+  - Our single node handled 46 Gbps with 16 threads.
+  - 4 threads handled 4.4 Gbps unpaced, but only with a 64 MB buffer.
+- **The danger is bursts, not average rate.** A fan-out sender sends in bursts. With E2SAR's
+  3 MB default buffer, 4.4 Gbps of bursty traffic lost **9.7%** of batches on one node. Five
+  nodes each seeing about 4.8 Gbps are in exactly that range.
+- **What matters, by importance:**
+  1. **Receive socket buffer, large and actually granted.** Set `rcvSocketBufSize` to 64 MB
+     (it's settable from Java in 0.3.x) and make sure `net.core.rmem_max` allows it. On
+     Perlmutter compute nodes this has to be checked. On 0.3.x a lower limit silently caps
+     the buffer; 0.4 would fail loudly instead. **This alone decides whether the workers lose
+     data at these rates.**
+  2. **Receive threads per node:** enough so that per-node packets/s ÷ threads stays below
+     about 85k. At 64 MB, 4 threads handle about 340k packets/s, roughly 24 Gbps per node.
+     5–20 nodes at 4 threads each are far above the path's ceiling.
+  3. **Upgrading to 0.4.0rc1:** recommended for correctness (the buffer check) and for being
+     on the maintained line, but **not required for throughput**.
+     - Batched receive would also need new e2sar-java bindings (`rcvIovecSize`) and an
+       optimization-selection call.
+     - It showed no gain in our runs.
+     - The upgrade has breaking changes: URI format, `withLBHeader`, and a buffer check
+       that fails on hosts with small socket limits.
+- **How to confirm:** check 0.3.x receivers by watching UDP `RcvbufErrors` on each worker
+  (`nstat -az UdpRcvbufErrors` or `/proc/net/snmp`) during a run. If it rises, the buffer is too
+  small whatever the version is.
+- **What actually caps the pipeline** is the ESnet path at about 24–25 Gbps, regardless of
+  receiver version or node count.
+
+## 3. Recommended settings
+
+### 3.1 Sender (`scripts/start-gluex-sender.sh`, `scripts/start-gluex-multidata-sender.sh`)
+
+Both scripts use image 0.1.3a15, with MTU 9000, rate unlimited (`-1.0`) and data ID 1. Options:
+
+| Option | Recommended | Why |
+| --- | --- | --- |
+| `--parallel P` | **16** (a range of 8–16 is fine) | Files read at a time. About 0.35 Gbps of real data per reader with the work queue. 16 readers use about 9 busy cores. |
+| `--repeat N` | **64** with `--parallel 1` (measured), or **4** with `--parallel 16` (extrapolated) | Copies of each batch. Rate ≈ 0.36 × busy readers × N. Pick P × N for the target; stay at or below about 24 Gbps for loss within 0.02%. |
+| `--numsocks S` | default (max(4, P × N), capped at 128) | Send threads. The default was always enough: at 64 send threads, 7.7 cores carried 24.9 Gbps, and sending never limited. |
+| `--eventsize MB` | **1** (default) | Batch size. Not swept yet (phase 7). Smaller batches lose less data per dropped packet on a lossy path. |
+| `--rate R` | `-1.0` (unlimited) for maximum throughput | With 64 MB receive buffers, unpaced bursts are absorbed. Use a cap only if receivers keep the 3 MB default. |
+
+**Configurations by goal:**
+
+| Goal | `--parallel` | `--repeat` | Expected goodput |
+| --- | --- | --- | --- |
+| Highest rate within 0.02% loss on this path | 1 | 64 | about 23–24 Gbps |
+| Same rate with more distinct data in flight | 16 | 4 | about 22 Gbps (5.6 × 4; extrapolated, not measured) |
+| One copy of the dataset, as fast as possible | 16 | — (1) | about 5.6 Gbps |
+| Push the path (loss above threshold) | 1 | 128 | about 45 Gbps, 0.57% loss |
+
+For example, `start-gluex-sender.sh --lbid 2 --parallel 16 --repeat 4`. In `--at-once` mode the
+multidata sender runs one `e2sar-root` per feed, so divide P × N among the feeds. The total
+across feeds is what the path sees.
+
+### 3.2 Receivers
+
+**`e2sar-root --recv`** (`scripts/start-gluex-receiver.sh`, options after `--`), image 0.1.3a15:
+
+| Option | Recommended | Why |
+| --- | --- | --- |
+| `--recv-bufsize-mb` | **64** | The 3 MB default overflowed on unpaced bursts (9.7% loss). 64 MB removed every drop. It must not exceed the node's `net.core.rmem_max`; e2sar-root checks this before registering. |
+| `--recv-threads` | **ceil(expected packets/s ÷ 85k)**, at least 4. That's about 4 per 6 Gbps, 8 for 24 Gbps, 16 for 46 Gbps. | One thread per UDP port, about 85–90k packets/s each. A thread is about 1 core (busy-poll), so stay within the node's core limit (32 per user on login nodes). |
+| `--recvmmsg` | on (optional) | Harmless; no measured gain. |
+| `--nosave` | for counting-only tests | Writing batches to disk is a separate limit. |
+
+For example: `start-gluex-receiver.sh --lbid 2 --dataid 1 -- --recv-threads 8 --recv-bufsize-mb 64 --recvmmsg`
+
+**ERSAP/HAIDIS workers (E2SAR 0.3.x via e2sar-java)**, depending on the answer in section 2:
+
+| Setting | Recommended | Notes |
+| --- | --- | --- |
+| `ReassemblerFlags.rcvSocketBufSize` | **64 MB (67108864)** | Settable in e2sar-java today. Most important single setting. |
+| Receive threads (`numRecvThreads`) | **4 per node** for 5–20 nodes | Per-node load at the path ceiling is 1.2–4.8 Gbps (about 17–70k packets/s). Raise it if one node takes more than about 24 Gbps. |
+| `net.core.rmem_max` on the compute nodes | **at least 64 MB** | Check it on Perlmutter compute nodes. On 0.3.x a lower limit silently caps the buffer. login26 has 2 GB. |
+| Monitor | UDP `RcvbufErrors` per worker during runs | Rising means the buffer or the threads are too small. |
+| E2SAR 0.4.0rc1 + recvmmsg | optional | Needs `rcvIovecSize` added to e2sar-java. Not required for throughput (section 2.3). |
+
+## 4. Not covered yet
+
+- **Phases 5–9 of the plan were not run:** send-thread sweep, combined grid, batch size,
+  sendmmsg on/off, and the repeated confirmation runs. Batch size (phase 7) is the most relevant
+  remaining one, because it trades per-batch overhead against data lost per dropped packet on
+  the path.
+- **The receiver was one login node, not ERSAP on compute nodes.** Per-node figures carry over,
+  but ERSAP's own processing rate wasn't measured.
+- **All runs used warm data** (the corpus was in ZFS ARC). Cold reads from NVMe weren't measured.
