@@ -15,10 +15,15 @@ Per-run data is in `tmp/sweep/`, which is untracked.
 - **One receiver took 46 Gbps (631k packets/s) with zero host drops.** It needed 16 receive
   threads, a 64 MB socket buffer per port, and batched receive, on a login node limited to
   32 cores per user.
-- **The network path between the two hosts is the real limit, at about 24 Gbps.** Above about
-  25 Gbps, 0.15% of packets go missing between ejfat-fs and login26. Neither host's drop
-  counters see them. Because each lost packet takes its whole 1 MB batch with it, this becomes
-  0.57% batch loss. At 24 Gbps and below, path loss is 0.003–0.006% of packets.
+- **The network path carried the full 45 Gbps, but its packet loss rises with rate.**
+  - At 45 Gbps, 99.85% of packets arrived, and 44.3 Gbps of complete batches were delivered.
+  - The other 0.15% of packets went missing between ejfat-fs and login26, with no drop counter
+    rising on either host. At 12–24 Gbps only 0.0004–0.002% went missing.
+  - Lost packets cluster within batches (about 30 of a batch's ~117 packets each time), so
+    0.15% packet loss became 0.57% batch loss.
+  - **24 Gbps is the highest rate measured within the 0.02% batch-loss threshold, not a
+    capacity limit.** No runs were made between 24 and 45 Gbps, so where the loss crosses that
+    threshold is unknown.
 - **Two code fixes came out of the sweep:**
   - **Receive buffer (0.1.3a14):** the 3 MB default receive buffer overflowed on unpaced
     bursts and lost up to 9.7% of batches. A larger buffer removed the loss completely.
@@ -92,9 +97,9 @@ The remaining gap from the ideal comes from small files and from the cost of sta
 | 4 | 4 | 4 | 1.54 | 1.57 (21k) | 8,192 | 0 | — | 0 | 2.6 (1.3) | — |
 | 8 | 8 | 4 | 2.97 | 3.07 (41k) | 16,384 | 0 | — | 0 | 3.0 (1.6) | — |
 | 16 | 16 | 4 | 6.11 | 6.19 (84k) | 32,768 | 0 | — | 0 | 3.9 (2.2) | — |
-| 32 | 32 | 4 | 11.81 | 12.2 (165k) | 65,536 | 0.0015% | 0.006% | 0 | 6.3 (3.5) | 4.1 |
+| 32 | 32 | 4 | 11.81 | 12.2 (165k) | 65,536 | 0.0015% | 0.0004% | 0 | 6.3 (3.5) | 4.1 |
 | 64 | 64 | 4 | 24.42 | 24.9 (334k) | 131,072 | **0.61%** | — | **49,078** | 11.6 (7.7) | 3.9 (saturated) |
-| 64 | 64 | **8** | 22.81 | 23.5 (320k) | 131,072 | **0.011%** | 0.003% | **0** | 8.6 (5.2) | 8.1 |
+| 64 | 64 | **8** | 22.81 | 23.5 (320k) | 131,072 | **0.011%** | 0.002% | **0** | 8.6 (5.2) | 8.1 |
 | 128 | 128 | **16** | **44.55** | **45.5 (629k)** | 262,144 | 0.57% | **0.15%** | **0** | 19.1 (12.9) | 16.0 |
 
 - **Copies scale linearly:** each copy adds about 0.37 Gbps for almost no extra CPU (about
@@ -104,24 +109,35 @@ The remaining gap from the ideal comes from small files and from the cost of sta
 - **Each receive thread handles about 85–90k packets/s.** At 64 copies, 4 threads saturated
   (about 76% of their time in the kernel) and dropped packets. With 8 threads there were no
   drops at 23.5 Gbps, and with 16 threads none at 46 Gbps.
-- **The network path, not the hosts, loses packets at the top rate:**
-  - At 45 Gbps, 47,440 packets never reached login26, while every drop counter on both hosts
-    stayed at zero.
-  - The losses were spread evenly through the run.
-  - At 12–24 Gbps the path lost only 0.003–0.006% of packets.
+- **The path carried 45 Gbps; its packet loss rises with rate:**
+  - At 45 Gbps, 47,404 of 30.9 million packets (0.15%) never reached login26, while every drop
+    counter on both hosts stayed at zero. The other 99.85% arrived, and 44.3 Gbps of complete
+    batches were delivered.
+  - At 12 and 24 Gbps only 29 and 372 packets went missing (0.0004% and 0.002%).
+  - The losses were spread evenly through the run, and each lost batch was missing about 30 of
+    its ~117 packets. That clustering suggests short bursts of drops (for example, a queue
+    overflowing briefly) rather than random single-packet loss. This is an inference.
   - The likely places are the ESnet path, the LB FPGA, or NERSC's ingress. **Worth raising with
     ESnet.**
+- Packet counts in this table are E2SAR's own: the sender's `Total UDP packets sent` and the
+  receiver's `Total packets`. The hosts' general network counters include other traffic and
+  overstate the loss at low rates.
 
-### 1.5 Practical ceiling on this path
+### 1.5 Highest measured rates
 
-| Goal | Configuration | Goodput | Batch loss |
+| Goal | Configuration | Goodput sent (delivered as complete batches) | Batch loss (packet loss) |
 | --- | --- | --- | --- |
-| Highest rate within the 0.02% loss threshold | 1 reader × 64 copies, 64 send threads, receiver with 8 threads and a 64 MB buffer | **22.8–24.4** | 0.011% (path) |
-| Highest rate, loss acceptable | 1 reader × 128 copies, 128 send threads, receiver with 16 threads and a 64 MB buffer | 44.6 | 0.57% (path) |
-| One copy of the data, maximum | 16 readers × 1 copy | 5.6 | 0 |
+| Highest rate within the 0.02% loss threshold | 1 reader × 64 copies, 64 send threads, receiver with 8 threads and a 64 MB buffer | **22.8–24.4** (22.8) | 0.011% (0.002%) |
+| Highest rate measured | 1 reader × 128 copies, 128 send threads, receiver with 16 threads and a 64 MB buffer | **44.6** (44.3) | 0.57% (0.15%) |
+| One copy of the data, maximum | 16 readers × 1 copy | 5.6 (5.6) | 0 |
 
-The loss threshold was raised from 0.01% to 0.02% during the sweep (user decision), because
-the path alone loses about 0.01% at 24 Gbps.
+- **Loss threshold:** raised from 0.01% to 0.02% during the sweep (user decision), because the
+  path alone loses about 0.01% of batches at 24 Gbps.
+- **Untested range:** no runs were made between 24 and 45 Gbps, so the rate at which path loss
+  crosses 0.02% is unknown. One run at about 34 Gbps (96 copies, 12 receive threads) would
+  narrow it down.
+- **Whether 0.57% is acceptable** depends on the application: E2SAR discards a batch that is
+  missing any packet.
 
 ### 1.6 Issues found
 
@@ -131,7 +147,7 @@ the path alone loses about 0.01% at 24 Gbps.
 | `--parallel` rounds left about half the readers idle | e2sar-root | 35–45% lower send rate | Fixed in 0.1.3a15 (work queue) |
 | Receive thread busy-polls: the `select()` timeout is never reset | E2SAR Reassembler (0.3.2, 0.4.0rc1 and main) | Each receive thread uses a full core at any rate | Not fixed. Report upstream |
 | Segmenter dispatcher busy-polls when its queue is empty | E2SAR Segmenter | One sender core at 100% while sending | Not fixed. Report upstream |
-| Path loss above about 25 Gbps | ESnet / LB 2 / NERSC ingress | 0.15% of packets lost at 45 Gbps | Raise with ESnet |
+| Path packet loss rises with rate | ESnet / LB 2 / NERSC ingress | 0.002% of packets at 24 Gbps, 0.15% at 45 Gbps | Raise with ESnet |
 | login15 `/images` was 100% full, so podman-hpc failed there | NERSC login node | Use another login node | Report to NERSC if it persists |
 
 ## 2. Does the pipeline need E2SAR 0.4.0rc1? (5–20 receiver nodes)
@@ -161,8 +177,8 @@ the path alone loses about 0.01% at 24 Gbps.
 **Upgrading to 0.4.0rc1 is not what unlocks the maximum rate. The receive socket buffer is.**
 
 - **Per-node load is low with 5–20 nodes.** The load balancer spreads events across workers.
-  At the path's ceiling of about 24 Gbps, each node gets 4.8 Gbps with 5 nodes and 1.2 Gbps
-  with 20. Even at 45 Gbps it's 9 Gbps and 2.3 Gbps.
+  At 24 Gbps (the highest rate within the loss threshold), each node gets 4.8 Gbps with 5 nodes
+  and 1.2 Gbps with 20. At 45 Gbps (the highest rate measured) it's 9 Gbps and 2.3 Gbps.
   - Our single node handled 46 Gbps with 16 threads.
   - 4 threads handled 4.4 Gbps unpaced, but only with a 64 MB buffer.
 - **The danger is bursts, not average rate.** A fan-out sender sends in bursts. With E2SAR's
@@ -176,7 +192,7 @@ the path alone loses about 0.01% at 24 Gbps.
      data at these rates.**
   2. **Receive threads per node:** enough so that per-node packets/s ÷ threads stays below
      about 85k. At 64 MB, 4 threads handle about 340k packets/s, roughly 24 Gbps per node.
-     5–20 nodes at 4 threads each are far above the path's ceiling.
+     5–20 nodes at 4 threads each can take well over the 45 Gbps measured.
   3. **Upgrading to 0.4.0rc1:** recommended for correctness (the buffer check) and for being
      on the maintained line, but **not required for throughput**.
      - Batched receive would also need new e2sar-java bindings (`rcvIovecSize`) and an
@@ -187,8 +203,9 @@ the path alone loses about 0.01% at 24 Gbps.
 - **How to confirm:** check 0.3.x receivers by watching UDP `RcvbufErrors` on each worker
   (`nstat -az UdpRcvbufErrors` or `/proc/net/snmp`) during a run. If it rises, the buffer is too
   small whatever the version is.
-- **What actually caps the pipeline** is the ESnet path at about 24–25 Gbps, regardless of
-  receiver version or node count.
+- **What limits the pipeline at the top rates is loss on the path, not the receivers.** At
+  45 Gbps, 0.15% of packets (0.57% of batches) are lost before reaching any worker, whatever
+  the receiver version or node count.
 
 ## 3. Recommended settings
 
@@ -211,7 +228,7 @@ Both scripts use image 0.1.3a15, with MTU 9000, rate unlimited (`-1.0`) and data
 | Highest rate within 0.02% loss on this path | 1 | 64 | about 23–24 Gbps |
 | Same rate with more distinct data in flight | 16 | 4 | about 22 Gbps (5.6 × 4; extrapolated, not measured) |
 | One copy of the dataset, as fast as possible | 16 | — (1) | about 5.6 Gbps |
-| Push the path (loss above threshold) | 1 | 128 | about 45 Gbps, 0.57% loss |
+| Highest rate measured (loss above threshold) | 1 | 128 | about 44.6 Gbps sent, 44.3 delivered; 0.57% batch loss |
 
 For example, `start-gluex-sender.sh --lbid 2 --parallel 16 --repeat 4`. In `--at-once` mode the
 multidata sender runs one `e2sar-root` per feed, so divide P × N among the feeds. The total
@@ -235,7 +252,7 @@ For example: `start-gluex-receiver.sh --lbid 2 --dataid 1 -- --recv-threads 8 --
 | Setting | Recommended | Notes |
 | --- | --- | --- |
 | `ReassemblerFlags.rcvSocketBufSize` | **64 MB (67108864)** | Settable in e2sar-java today. Most important single setting. |
-| Receive threads (`numRecvThreads`) | **4 per node** for 5–20 nodes | Per-node load at the path ceiling is 1.2–4.8 Gbps (about 17–70k packets/s). Raise it if one node takes more than about 24 Gbps. |
+| Receive threads (`numRecvThreads`) | **4 per node** for 5–20 nodes | Per-node load is 1.2–4.8 Gbps at 24 Gbps total and 2.3–9 Gbps at 45 Gbps (about 30–125k packets/s). 4 threads handle about 340k packets/s. Raise it if one node takes more than about 24 Gbps. |
 | `net.core.rmem_max` on the compute nodes | **at least 64 MB** | Check it on Perlmutter compute nodes. On 0.3.x a lower limit silently caps the buffer. login26 has 2 GB. |
 | Monitor | UDP `RcvbufErrors` per worker during runs | Rising means the buffer or the threads are too small. |
 | E2SAR 0.4.0rc1 + recvmmsg | optional | Needs `rcvIovecSize` added to e2sar-java. Not required for throughput (section 2.3). |

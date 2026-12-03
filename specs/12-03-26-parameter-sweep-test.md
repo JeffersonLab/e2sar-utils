@@ -663,11 +663,15 @@ Rates in Gbps.
 
 **N=128 with T=16 (`p4-N128-T16`): about 45 Gbps from one reader; now the path loses packets.**
 
-| N | T | Send sockets | Sent | Received | Batch loss | Steady goodput | Sender tx (pkts/s) | Packets tx → rx (missing) | Host drops | Sender CPU (parent) | Receiver cores |
+| N | T | Send sockets | Sent | Received | Batch loss | Steady goodput | Sender tx (pkts/s) | E2SAR packets sent → received (missing) | Host drops | Sender CPU (parent) | Receiver cores |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| 32 | 4 | 32 | 65,536 | 65,535 | 0.0015% | 11.81 | 12.2 (165k) | 7,721,958 → 7,721,483 (475, 0.006%) | 0 | 6.3 (3.5) | 4.1 |
-| 64 | 8 | 64 | 131,072 | 131,058 | 0.011% | 22.81 | 23.5 (320k) | 15,442,991 → 15,442,477 (514, 0.003%) | 0 | — | 8.1 |
-| 128 | 16 | 128 | 262,144 | 260,650 | **0.57%** | **44.55** | 45.5 (629k) | 30,885,611 → 30,838,171 (**47,440, 0.15%**) | **0** | 19.1 (12.9) | 16.0 |
+| 32 | 4 | 32 | 65,536 | 65,535 | 0.0015% | 11.81 | 12.2 (165k) | 7,721,312 → 7,721,283 (29, 0.0004%) | 0 | 6.3 (3.5) | 4.1 |
+| 64 | 8 | 64 | 131,072 | 131,058 | 0.011% | 22.81 | 23.5 (320k) | 15,442,624 → 15,442,252 (372, 0.002%) | 0 | 8.6 (5.2) | 8.1 |
+| 128 | 16 | 128 | 262,144 | 260,650 | **0.57%** | **44.55** | 45.5 (629k) | 30,885,248 → 30,837,844 (**47,404, 0.15%**) | **0** | 19.1 (12.9) | 16.0 |
+
+Packet counts are E2SAR's own: the sender's `Total UDP packets sent` and the receiver's
+`Total packets`. An earlier version of this table used the hosts' general network counters,
+which include unrelated traffic and overstated the loss at 12–24 Gbps (0.003–0.006%).
 
 - **The sender delivered 45.5 Gbps on the wire from a single reader** (0.5 cores), with 12.9
   parent cores for 128 send threads, and no `Send errors`, `SndbufErrors` or `tx_drop`.
@@ -675,16 +679,21 @@ Rates in Gbps.
   reached, so N=128 is the end of the fan-out with P=1.
 - **The receiver (T=16, 64 MB, recvmmsg) took 46 Gbps / 631k pkts/s with zero host drops**:
   no `RcvbufErrors`, `InErrors` or `rx_drop`, and no `Enqueue loss`. It used 16 cores of the 32-core cap.
-- **Missing packets jump at 45 Gbps.** 0.15% of packets never reached login26, against
-  0.003–0.006% at 12–24 Gbps. Neither host's counters account for them, so they were dropped
-  between the hosts (ESnet path, LB FPGA, or the NERSC ingress). Each lost packet takes its whole
-  batch with it (1 MB, about 115 fragments), so 0.15% packet loss becomes 0.57% batch loss. The
-  losses are spread evenly over the run (117–206 per 10% of the run), so this is sustained, not
-  a burst at start-up.
-- **The practical single-sender, single-receiver ceiling on this path is therefore about 24 Gbps
-  of goodput** (N=64, T=8: 0.011% loss, within 0.02%). The sender and the receiver can each do
-  at least 45 Gbps. Above about 25 Gbps the path loses packets at a rate no host setting
-  can fix. That's worth raising with ESnet (LB 2 data-plane capacity, NERSC ingress).
+- **The path carried 45 Gbps, with packet loss rising with rate.** 0.15% of packets never
+  reached login26, against 0.0004–0.002% at 12–24 Gbps. Neither host's counters account for
+  them, so they were dropped between the hosts (ESnet path, LB FPGA, or the NERSC ingress). The
+  other 99.85% arrived, and 44.3 Gbps of complete batches were delivered.
+  - Each lost batch was missing about 30 of its ~117 packets, so 0.15% packet loss becomes
+    0.57% batch loss. That clustering suggests short bursts of drops rather than random single
+    losses (an inference).
+  - The losses are spread evenly over the run (117–206 per 10% of the run), so this is sustained,
+    not a start-up burst.
+- **24 Gbps of goodput (N=64, T=8: 0.011% batch loss) is the highest rate measured within the
+  0.02% threshold, not the path's capacity.** The sender, the receiver and the path all carried
+  45 Gbps. Only the loss rate rises. No runs were made between 24 and 45 Gbps, so where loss
+  crosses 0.02% is unknown; a run at N=96 (about 34 Gbps, T=12) would narrow it. The loss above
+  24 Gbps can't be fixed by host settings, so it's worth raising with ESnet (LB 2 data-plane
+  capacity, NERSC ingress).
 
 ## Results
 
