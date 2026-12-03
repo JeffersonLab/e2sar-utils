@@ -350,9 +350,42 @@ Example (20 Gbps over 2 feeds):
     --parallel 1 --repeat 27 --eventsize 1
 ```
 
-#### Three GlueX corpora (2017, 2018 fall, 2018 spring)
+Notes:
+- **Loss figures:**
+  - The 0.02% threshold is the loss level accepted in this sweep.
+  - **At 30 and 40 Gbps** the losses are packets dropped in the network between the hosts. They
+    were 0.15–0.31% of packets (0.57–0.97% of batches) in three runs at 45 Gbps, and 0.002% of
+    packets at 23 Gbps. Nothing between those rates was measured, so the 30 and 40 Gbps
+    estimates are rough.
+  - The receivers must also be set up for the rate (section 3.3). Otherwise loss rises at the
+    receivers as well.
+- **`--numsocks`:** leave it at the default, max(4, P × N), capped at 128 per feed. Each feed
+  must stay at or below 128 send threads, so `--parallel × --repeat` per feed ≤ 128.
+- **Copies vs. distinct data:** the tables use one reader with many copies, because that's
+  what was measured. For more distinct data per second, read more files at once and send fewer
+  copies. For example, `--parallel 16 --repeat 2` should give about 11 Gbps, and
+  `--parallel 16 --repeat 4` about 22 Gbps. These are extrapolated from 5.64 Gbps at
+  `--parallel 16` and not measured. They use more sender CPU: about 9 reader cores at
+  `--parallel 16`.
+- **Several feeds:** each feed reads its own files, so N feeds give N times more distinct data
+  for the same total rate. Each feed also adds one more data ID for the receivers to handle.
+  GlueX data directories on ejfat-fs under `/nvme/haidis/gluex/eta3pi_trees/`: `data2017`
+  (350 files), `data2018F` (427), `data2018S` (548), `data2018F_lowE` (48); `data2020` is empty.
+  The `mc*` directories hold simulated events.
+- **Feeds of different sizes:** with `--at-once` the script waits for every feed to finish its
+  pass before starting the next one, so the total rate drops while the larger feeds finish.
+  For the three GlueX corpora this is a large effect; see section 3.2.
+- **Sender CPU** (ejfat-fs has 128 cores): about 5.5 cores at 10 Gbps, 9 at 20 Gbps and 17 at
+  40 Gbps with one reader per feed. That's far below the host's limit.
 
-The three data corpora on ejfat-fs, each sent under its own data ID:
+### 3.2 Sending the three GlueX corpora (2017, 2018 fall, 2018 spring)
+
+How to start the multidata sender for the three GlueX data corpora on ejfat-fs, for target rates
+from 1 to 40 Gbps. Each corpus is one feed (`-f <directory>:<data ID>`), sent under its own data
+ID. Choose Option A to send all three at the same time, or Option B to send them one after
+another.
+
+The three corpora:
 
 | Feed | Directory | Files | Size on disk | Event data per pass (est.) |
 | --- | --- | --- | --- | --- |
@@ -360,9 +393,26 @@ The three data corpora on ejfat-fs, each sent under its own data ID:
 | `-f /nvme/haidis/gluex/eta3pi_trees/data2018F:2` | data2018F | 427 | 242 GB | about 109 GB |
 | `-f /nvme/haidis/gluex/eta3pi_trees/data2018S:3` | data2018S | 548 | 331 GB | about 149 GB |
 
-**Option A, all three at once (`--at-once`).** Three `e2sar-root` processes send at the same
-time, so the total is three times the per-feed rate. The script applies the same `--parallel`
-and `--repeat` to every feed.
+#### Before you start
+
+- **Receivers:** set them up for the total rate first (section 3.3). Both options send three
+  data IDs (1, 2, 3) to the same load balancer.
+- **Loss (⚠️ rows):** at 30 and 40 Gbps some batches are lost in the network between the hosts.
+  The 0.02% threshold is the loss level accepted in this sweep. Details are in section 1.4.1;
+  the estimates for 30 and 40 Gbps are rough, because nothing between 24 and 45 Gbps was
+  measured.
+- **Extrapolated:** these rates are extrapolated from the measured single-process runs. Three
+  `e2sar-root` processes running together (Option A) were not tested.
+- **Stopping:** `touch /tmp/stop-e2sar-multi-loop-<lbid>` ends the loop after the current pass;
+  `./stop-gluex-multidata-sender.sh --lbid <lbid>` stops it immediately.
+- **Other rates and feeds:** for other combinations, see the general multidata tables in
+  section 3.1.
+
+#### Option A: all three at once (`--at-once`)
+
+Three `e2sar-root` processes send at the same time, so the total is three times the per-feed
+rate. The script applies the same `--parallel` and `--repeat` to every feed. Replace `<N>` with
+the `--repeat` value for your target rate from the table.
 
 ```bash
 ./start-gluex-multidata-sender.sh --lbid 2 --at-once \
@@ -392,9 +442,11 @@ and `--repeat` to every feed.
 > Averaged over a pass, the rate is about 73% of the full total ("Average over a pass" column).
 > Then the cycle repeats. The loss in the ⚠️ rows applies while all three feeds run.
 
-**Option B, one corpus at a time (`--sequential`).** One `e2sar-root` process at a time, so
-the rate stays at the full target while each corpus is sent, then moves to the next. Only one
-data ID is active at any moment.
+#### Option B: one corpus at a time (`--sequential`)
+
+One `e2sar-root` process at a time, so the rate stays at the full target while each corpus is
+sent, then moves to the next. Only one data ID is active at any moment. Replace `<P>` and `<N>`
+with the `--parallel` and `--repeat` values for your target rate from the table.
 
 ```bash
 ./start-gluex-multidata-sender.sh --lbid 2 --sequential \
@@ -420,38 +472,7 @@ data ID is active at any moment.
 > three corpora; reading more files at once (`--parallel 16`) shortens it to about 8 minutes,
 > but each copy then costs more CPU.
 
-Both options: these rates are extrapolated from the measured single-process runs. Three
-`e2sar-root` processes running together (Option A) were not tested.
-
-Notes:
-- **Loss figures:**
-  - The 0.02% threshold is the loss level accepted in this sweep.
-  - **At 30 and 40 Gbps** the losses are packets dropped in the network between the hosts. They
-    were 0.15–0.31% of packets (0.57–0.97% of batches) in three runs at 45 Gbps, and 0.002% of
-    packets at 23 Gbps. Nothing between those rates was measured, so the 30 and 40 Gbps
-    estimates are rough.
-  - The receivers must also be set up for the rate (section 3.2). Otherwise loss rises at the
-    receivers as well.
-- **`--numsocks`:** leave it at the default, max(4, P × N), capped at 128 per feed. Each feed
-  must stay at or below 128 send threads, so `--parallel × --repeat` per feed ≤ 128.
-- **Copies vs. distinct data:** the tables use one reader with many copies, because that's
-  what was measured. For more distinct data per second, read more files at once and send fewer
-  copies. For example, `--parallel 16 --repeat 2` should give about 11 Gbps, and
-  `--parallel 16 --repeat 4` about 22 Gbps. These are extrapolated from 5.64 Gbps at
-  `--parallel 16` and not measured. They use more sender CPU: about 9 reader cores at
-  `--parallel 16`.
-- **Several feeds:** each feed reads its own files, so N feeds give N times more distinct data
-  for the same total rate. GlueX data directories on ejfat-fs under
-  `/nvme/haidis/gluex/eta3pi_trees/`: `data2017` (350 files), `data2018F` (427), `data2018S`
-  (548), `data2018F_lowE` (48); `data2020` is empty. The `mc*` directories hold simulated events. They also add one more data ID for the receivers to handle. Each
-  data ID needs its own receivers (one receiver per data ID with `start-gluex-receiver.sh`).
-- **Small differences between feeds:** feeds whose files differ in size finish their pass at
-  different times. With `--at-once` the script waits for all feeds before starting the next
-  pass, so the total rate dips briefly between passes.
-- **Sender CPU** (ejfat-fs has 128 cores): about 5.5 cores at 10 Gbps, 9 at 20 Gbps and 17 at
-  40 Gbps with one reader per feed. That's far below the host's limit.
-
-### 3.2 Receivers
+### 3.3 Receivers
 
 **`e2sar-root --recv`** (`scripts/start-gluex-receiver.sh`, options after `--`), image 0.1.3a15:
 
