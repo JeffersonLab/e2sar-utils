@@ -31,6 +31,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include <fstream>
 #include <iostream>
 #include <memory>
 #include <mutex>
@@ -73,6 +74,7 @@ private:
     static constexpr const char* KEY_WITH_CP        = "with_cp";
     static constexpr const char* KEY_VALIDATE_CERT  = "validate_cert";
     static constexpr const char* KEY_VERBOSE        = "verbose";
+    static constexpr const char* KEY_RCV_SOCK_BUF   = "rcv_socket_buf_size";
 
     // Configuration (populated by configure())
     std::string ejfat_uri_;
@@ -84,6 +86,8 @@ private:
     bool with_cp_                 = false;
     bool validate_cert_           = true;
     bool verbose_                 = false;
+    // SO_RCVBUF per UDP receive socket; E2SAR default is only 3 MB
+    std::size_t rcv_socket_buf_size_ = 64UL * 1024 * 1024;  // 64 MB
 
     // Poll granularity when waiting for a reassembled event
     static constexpr int POLL_STEP_MS = 100;
@@ -150,6 +154,14 @@ ersap::EngineData EjfatReceiverActor::configure(ersap::EngineData& input)
         if (ersap::stdlib::has_key(cfg, KEY_VERBOSE)) {
             verbose_ = ersap::stdlib::get_bool(cfg, KEY_VERBOSE);
         }
+        if (ersap::stdlib::has_key(cfg, KEY_RCV_SOCK_BUF)) {
+            const int v = ersap::stdlib::get_int(cfg, KEY_RCV_SOCK_BUF);
+            if (v <= 0) {
+                throw ersap::stdlib::JsonError(
+                    "EjfatReceiverActor: 'rcv_socket_buf_size' must be greater than 0");
+            }
+            rcv_socket_buf_size_ = static_cast<std::size_t>(v);
+        }
 
         if (ejfat_uri_.empty()) {
             throw ersap::stdlib::JsonError(
@@ -182,6 +194,7 @@ ersap::EngineData EjfatReceiverActor::configure(ersap::EngineData& input)
                       << "\n  max_wait_ms      = " << max_wait_ms_
                       << "\n  with_cp          = " << (with_cp_ ? "true" : "false")
                       << "\n  validate_cert    = " << (validate_cert_ ? "true" : "false")
+                      << "\n  rcv_socket_buf   = " << rcv_socket_buf_size_ << " bytes"
                       << std::endl;
         }
 
@@ -221,6 +234,20 @@ bool EjfatReceiverActor::initializeReassembler(std::string& err)
     // Without the control plane the segmenter's LB header stays on the wire.
     rflags.withLBHeader = !with_cp_;
     rflags.eventTimeout_ms = event_timeout_ms_;
+    // SO_RCVBUF for each UDP receive socket (E2SAR default is only 3 MB).
+    rflags.rcvSocketBufSize = static_cast<int>(rcv_socket_buf_size_);
+    // Linux silently caps SO_RCVBUF at net.core.rmem_max, so warn if that is lower.
+    {
+        std::ifstream rmem("/proc/sys/net/core/rmem_max");
+        unsigned long rmem_max = 0;
+        if (rmem >> rmem_max && rmem_max < rcv_socket_buf_size_) {
+            std::cerr << "EjfatReceiverActor: warning, net.core.rmem_max ("
+                      << rmem_max << " bytes) is below requested receive socket buffer ("
+                      << rcv_socket_buf_size_ << " bytes); the kernel will cap it. "
+                      << "Raise it with: sysctl -w net.core.rmem_max="
+                      << rcv_socket_buf_size_ << std::endl;
+        }
+    }
     if (with_cp_) {
         rflags.validateCert = validate_cert_;
     }

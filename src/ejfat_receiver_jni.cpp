@@ -40,6 +40,8 @@
 #include <cstdint>
 #include <cstring>
 #include <exception>
+#include <fstream>
+#include <iostream>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -49,6 +51,9 @@ namespace {
 
 constexpr int POLL_STEP_MS = 100;
 constexpr std::size_t HEADER_SIZE = sizeof(double);  // data_id encoded as double
+// SO_RCVBUF per UDP receive socket; E2SAR default is only 3 MB. Fixed here
+// rather than passed from Java so the nativeCreate signature stays unchanged.
+constexpr int RCV_SOCKET_BUF_SIZE = 64 * 1024 * 1024;  // 64 MB
 
 // -----------------------------------------------------------------------
 // Bridge state
@@ -189,6 +194,19 @@ Java_org_jlab_epsci_ersap_examples_engines_generic_EjfatReceiverSource_nativeCre
     // segmenter's LB header stays on the wire and the reassembler must expect it.
     rflags.withLBHeader    = (jWithCp == JNI_FALSE);
     rflags.eventTimeout_ms = static_cast<int>(jEventTimeoutMs);
+    rflags.rcvSocketBufSize = RCV_SOCKET_BUF_SIZE;
+    // Linux silently caps SO_RCVBUF at net.core.rmem_max, so warn if that is lower.
+    {
+        std::ifstream rmem("/proc/sys/net/core/rmem_max");
+        unsigned long rmem_max = 0;
+        if (rmem >> rmem_max && rmem_max < static_cast<unsigned long>(RCV_SOCKET_BUF_SIZE)) {
+            std::cerr << "EjfatReceiverJni: warning, net.core.rmem_max ("
+                      << rmem_max << " bytes) is below requested receive socket buffer ("
+                      << RCV_SOCKET_BUF_SIZE << " bytes); the kernel will cap it. "
+                      << "Raise it with: sysctl -w net.core.rmem_max="
+                      << RCV_SOCKET_BUF_SIZE << std::endl;
+        }
+    }
     if (jWithCp == JNI_TRUE) {
         rflags.validateCert = (jValidateCert == JNI_TRUE);
     }
