@@ -68,6 +68,42 @@ The debug image includes: netcat, tcpdump, iproute2, ping, nano, and scapy.
 docker build --target compile -t e2sar-utils:build -f Dockerfile.cli .
 ```
 
+## Host Prerequisite: UDP Receive Buffer (`net.core.rmem_max`)
+
+The EJFAT receivers (`ersap-et-receiver`, `EjfatReceiverActor`, and the
+`EjfatReceiverJni` bridge) request a **64 MB** UDP receive socket buffer
+(`SO_RCVBUF`) for every E2SAR receive socket. Linux silently caps this at
+`net.core.rmem_max`, which defaults to only a few hundred KB on most
+distributions. Packets that overflow the buffer are dropped, and the dropped
+events can't be reassembled.
+
+`net.core.rmem_max` is a **host** kernel setting. It cannot be changed from
+inside the container, and `docker run --sysctl` does not apply to it (the
+container also runs with `--network=host`). Set it on the Docker host before
+starting the container:
+
+```bash
+# Check the current value
+sysctl net.core.rmem_max
+
+# Raise it to 64 MB for the running system
+sudo sysctl -w net.core.rmem_max=67108864
+
+# Make it persistent across reboots
+echo 'net.core.rmem_max = 67108864' | sudo tee /etc/sysctl.d/90-ejfat.conf
+sudo sysctl --system
+```
+
+If the limit is too low, the receivers log a warning at startup like this:
+```
+Warning: net.core.rmem_max (212992 bytes) is below requested receive socket buffer (67108864 bytes); the kernel will cap it.
+```
+
+`ersap-et-receiver` accepts `--rcv-socket-buf-size <bytes>` and
+`EjfatReceiverActor` accepts the `rcv_socket_buf_size` config key if you need a
+size other than 64 MB. Keep `net.core.rmem_max` at least as large as the value
+you choose.
+
 ## Run Commands
 
 ### Normal Runtime (ENTRYPOINT sequence)
@@ -180,6 +216,14 @@ ERROR: ET failed to start or exited immediately
 Common causes:
 - Port 23911 already in use
 - Insufficient shared memory (increase with `--shm-size=2g`)
+
+### Lost Events / `rmem_max` Warning
+
+If the receiver logs `net.core.rmem_max ... is below requested receive socket
+buffer`, or reports many lost events in its statistics, raise the host's UDP
+receive buffer limit as described in
+[Host Prerequisite: UDP Receive Buffer](#host-prerequisite-udp-receive-buffer-netcorermem_max),
+then restart the container.
 
 ### Missing Binaries
 
