@@ -10,6 +10,8 @@
 #include <chrono>
 #include <thread>
 #include <atomic>
+#include <climits>
+#include <fstream>
 #include <signal.h>
 
 namespace po = boost::program_options;
@@ -34,6 +36,8 @@ struct CommandLineArgs {
     int event_timeout_ms = 500;
     bool withCP = false;
     bool validate = true;
+    // UDP receive socket buffer (SO_RCVBUF) per receive socket; E2SAR default is 3 MB
+    size_t rcv_socket_buf_size = 64UL * 1024 * 1024;  // 64 MB default
 
     // ET system options
     std::string et_file;
@@ -192,6 +196,7 @@ std::unique_ptr<e2sar::Reassembler> initializeReassembler(
     uint16_t recv_port,
     size_t num_threads,
     int event_timeout_ms,
+    size_t rcv_socket_buf_size,
     bool withCP = false,
     bool validateCert = true) {
 
@@ -228,6 +233,20 @@ std::unique_ptr<e2sar::Reassembler> initializeReassembler(
     // When using control plane, LB strips/modifies the header
     rflags.withLBHeader = !withCP;
     rflags.eventTimeout_ms = event_timeout_ms;
+    // SO_RCVBUF for each UDP receive socket (E2SAR default is only 3 MB).
+    rflags.rcvSocketBufSize = static_cast<int>(rcv_socket_buf_size);
+    // Linux silently caps SO_RCVBUF at net.core.rmem_max, so warn if that is lower.
+    {
+        std::ifstream rmem("/proc/sys/net/core/rmem_max");
+        unsigned long rmem_max = 0;
+        if (rmem >> rmem_max && rmem_max < rcv_socket_buf_size) {
+            std::cerr << "Warning: net.core.rmem_max (" << rmem_max
+                      << " bytes) is below requested receive socket buffer ("
+                      << rcv_socket_buf_size << " bytes); the kernel will cap it. "
+                      << "Raise it with: sysctl -w net.core.rmem_max="
+                      << rcv_socket_buf_size << std::endl;
+        }
+    }
     // Only set validateCert when actually using control plane (SSL/TLS context)
     if (withCP) {
         rflags.validateCert = validateCert;
@@ -261,6 +280,8 @@ std::unique_ptr<e2sar::Reassembler> initializeReassembler(
     std::cout << "Reassembler started successfully" << std::endl;
     std::cout << "  Event timeout: " << event_timeout_ms << " ms" << std::endl;
     std::cout << "  Receive threads: " << num_threads << std::endl;
+    std::cout << "  Receive socket buffer (SO_RCVBUF): " << rcv_socket_buf_size
+              << " bytes (" << (rcv_socket_buf_size / (1024 * 1024)) << " MB)" << std::endl;
 
     return reassembler;
 }
@@ -427,6 +448,9 @@ CommandLineArgs parseArgs(int argc, char* argv[]) {
          "Number of receiver threads (default: 1)")
         ("event-timeout", po::value<int>(&args.event_timeout_ms)->default_value(500),
          "Event reassembly timeout in milliseconds (default: 500)")
+        ("rcv-socket-buf-size", po::value<size_t>(&args.rcv_socket_buf_size)->default_value(64UL * 1024 * 1024),
+         "UDP receive socket buffer size (SO_RCVBUF) in bytes (default: 67108864 = 64 MB; "
+         "requires net.core.rmem_max >= this value)")
         ("withcp,c", po::bool_switch(&args.withCP)->default_value(false),
          "Enable control plane interactions (default: false)")
         ("novalidate,v", po::bool_switch()->default_value(false),
@@ -460,6 +484,13 @@ CommandLineArgs parseArgs(int argc, char* argv[]) {
         // Validate event timeout
         if (args.event_timeout_ms <= 0) {
             throw std::runtime_error("--event-timeout must be greater than 0");
+        }
+
+        // Validate receive socket buffer size (passed to setsockopt as int)
+        if (args.rcv_socket_buf_size == 0 ||
+            args.rcv_socket_buf_size > static_cast<size_t>(INT_MAX)) {
+            throw std::runtime_error("--rcv-socket-buf-size must be between 1 and " +
+                                     std::to_string(INT_MAX) + " bytes");
         }
 
         // Validate ET event size
@@ -509,6 +540,7 @@ int main(int argc, char* argv[]) {
             args.recv_port,
             args.recv_threads,
             args.event_timeout_ms,
+            args.rcv_socket_buf_size,
             args.withCP,
             args.validate);
 
