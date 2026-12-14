@@ -178,7 +178,9 @@ ersap::EngineData EjfatProcessorActor::execute_group(
 
 std::vector<ersap::EngineDataType> EjfatProcessorActor::input_data_types() const
 {
-    return {ersap::type::BYTES};
+    // JSON is required so ERSAP will dispatch the configure() payload
+    // (mime-type application/json) to this engine.
+    return {ersap::type::BYTES, ersap::type::JSON};
 }
 
 std::vector<ersap::EngineDataType> EjfatProcessorActor::output_data_types() const

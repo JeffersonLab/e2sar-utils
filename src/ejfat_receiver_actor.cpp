@@ -404,8 +404,9 @@ std::vector<ersap::EngineDataType> EjfatReceiverActor::input_data_types() const
 {
     // Any input acts as a trigger; SINT32 mirrors the Java trigger-source pattern
     // used elsewhere in the pipeline, and BYTES allows chaining behind another
-    // native actor without a translation stage.
-    return {ersap::type::SINT32, ersap::type::BYTES};
+    // native actor without a translation stage. JSON is required so ERSAP will
+    // dispatch the configure() payload (mime-type application/json) to us.
+    return {ersap::type::SINT32, ersap::type::BYTES, ersap::type::JSON};
 }
 
 std::vector<ersap::EngineDataType> EjfatReceiverActor::output_data_types() const
