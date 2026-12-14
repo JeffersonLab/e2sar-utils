@@ -197,6 +197,12 @@ COPY --from=compile $E2SARINSTALL $E2SARINSTALL
 # Copy entire build context (coda/, ersap/, env.sh, etc.) to /work
 COPY . ${WORKDIR}/
 
+# Put the EJFAT ERSAP actors and JNI bridge built in the compile stage on the
+# C++ DPE's library path ($ERSAP_HOME/lib). meson installs them under
+# $E2SARINSTALL/lib/..., which c_dpe does not search; copying them here also
+# overwrites any stale host-built copy that came in with the build context.
+RUN find ${E2SARINSTALL} -name 'libEjfat*.so*' -exec cp -a {} ${WORKDIR}/ersap/lib/ \;
+
 # Create the default user-data directory.
 # chmod 1777 (sticky + world-rwx) lets any UID write here.
 # When a bind-mount is provided the host directory takes precedence.

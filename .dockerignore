@@ -21,3 +21,9 @@ ersap-data/
 .claude
 
 build
+
+# Never ship host-built EJFAT actor/JNI libraries: they link against the host's
+# Boost and fail to load in the image. The image copies its own build into
+# ersap/lib (see Dockerfile.cli, deploy stage).
+ersap/lib/libEjfat*
+ersap/plugins/**/libEjfat*
