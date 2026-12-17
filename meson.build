@@ -80,16 +80,22 @@ if enable_ersap
   endif
 
   fs = import('fs')
+  # Pick the directory that actually holds the shared libraries, not the one
+  # with ersap.pc: the repo tracks lib64/pkgconfig stubs, while ERSAP C++ is
+  # installed with libdir=lib. Prefer lib, which is also what c_dpe puts on
+  # LD_LIBRARY_PATH at runtime. fs.exists() follows symlinks, so a dangling
+  # link (e.g. an absolute host path inside a container) is skipped.
   ersap_libdir = ''
-  foreach cand : ['lib64', 'lib']
+  foreach cand : ['lib', 'lib64']
     candidate = ersap_root + '/' + cand
-    if ersap_libdir == '' and fs.exists(candidate + '/pkgconfig/ersap.pc')
+    if ersap_libdir == '' and fs.exists(candidate + '/libersap.so') and fs.exists(candidate + '/libxmsg.so')
       ersap_libdir = candidate
     endif
   endforeach
   if ersap_libdir == ''
-    error('Could not locate ersap.pc under ' + ersap_root + '/{lib64,lib}/pkgconfig')
+    error('Could not locate libersap.so and libxmsg.so under ' + ersap_root + '/{lib,lib64}')
   endif
+  message('ERSAP libraries: ' + ersap_libdir)
 
   ersap_incdir = ersap_root + '/include'
   ersap_dep = declare_dependency(
