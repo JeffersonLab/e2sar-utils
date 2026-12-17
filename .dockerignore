@@ -15,7 +15,7 @@ Dockerfile*
 dalitz_toy_data_*
 
 # Never bake user-data into the image; supply it via a bind-mount at runtime.
-# See ERSAP_USER_DATA in Dockerfile.cli and entrypoint.sh.
+# See ERSAP_USER_DATA in Dockerfile.cli and noet_entrypoint.sh / et_entrypoint.sh.
 ersap-data/
 
 .claude

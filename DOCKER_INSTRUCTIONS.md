@@ -14,29 +14,39 @@ This Docker image packages the complete E2SAR EJFAT tools suite along with all l
    - `MACHINE=Linux-x86_64` - Set for CODA binaries
    - `WORKDIR=/work` - All tools and dependencies reside here
    - `PATH` updated to include E2SAR, CODA, and ERSAP binaries
-   - ET port 23911 is exposed
+   - ET port 23911 is exposed (used by `et_entrypoint.sh`)
 
-3. **Entrypoint Script**: Custom `/usr/local/bin/entrypoint.sh` handles the startup sequence.
+3. **Entrypoint Scripts**: Two startup scripts are installed in `/usr/local/bin/`:
+   - `noet_entrypoint.sh` (**default ENTRYPOINT**): AFECS pipeline. `EjfatReceiverActor` receives E2SAR data directly; no ET system is started.
+   - `et_entrypoint.sh`: ET pipeline. Starts ET and the `ersap-et-receiver` bridge before ERSAP. Select it with `--entrypoint /usr/local/bin/et_entrypoint.sh`.
 
 ### Entrypoint Behavior
 
-The entrypoint script (`entrypoint.sh`) executes these steps in order:
+Both scripts execute these common steps:
 
 1. **Validate `EJFAT_URI`**: Checks that the environment variable is set (passed at runtime). Fails with clear error if missing.
 
 2. **Source ROOT Environment**: Sources `/rootlib/root/bin/thisroot.sh` to set up ROOT paths and libraries.
 
-3. **Source Custom Environment**: Sets CODA and ERSAP environment variables (CODA, CODA_BIN, CODA_LIB, ERSAP_HOME, ERSAP_USER_DATA) and updates PATH.
+3. **Set Custom Environment**: Exports CODA and ERSAP environment variables (CODA, CODA_BIN, CODA_LIB, ERSAP_HOME, ERSAP_USER_DATA) and updates PATH. Values passed with `-e` override the image defaults.
 
-4. **Start ET System**: Launches ET in background with:
-   ```
-   et_start -f /tmp/et_sys -v -d -n 1000 -s 2097152 -p 23911
-   ```
+4. **Determine `RECV_IP`**: Uses `RECV_IP` if set, otherwise the third address from `hostname -I`. `noet_entrypoint.sh` exports it so `services.yaml` can reference `${RECV_IP}`.
 
 5. **Start ERSAP**: Runs ERSAP in foreground (as PID 1) with:
    ```
-   exec ersap-shell haidis.ersap
+   exec ersap-shell $ERSAP_USER_DATA/haidis.ersap
    ```
+
+`et_entrypoint.sh` additionally starts, before ERSAP:
+
+- **ET System** in background:
+  ```
+  et_start -f /tmp/et_sys -v -d -n 10 -s 16777216 -p 23911
+  ```
+- **ersap-et-receiver** in background, bridging E2SAR data into ET:
+  ```
+  ersap-et-receiver -u $EJFAT_URI --withcp -v --recv-ip $RECV_IP --recv-port 10000 --recv-threads 8 --et-file /tmp/et_sys
+  ```
 
 The script uses `set -euo pipefail` for safety and prints diagnostic information during startup.
 
@@ -246,7 +256,7 @@ ls -la /work/ersap/bin/
 | ROOT installation | `/rootlib/root/` |
 | E2SAR installation | `/e2sar-install/` |
 | Environment script | `/work/env.sh` |
-| Entrypoint script | `/usr/local/bin/entrypoint.sh` |
+| Entrypoint scripts | `/usr/local/bin/noet_entrypoint.sh` (default), `/usr/local/bin/et_entrypoint.sh` |
 
 ## Advanced Usage
 

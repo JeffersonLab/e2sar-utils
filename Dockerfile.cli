@@ -209,19 +209,22 @@ RUN find ${E2SARINSTALL} -name 'libEjfat*.so*' -exec cp -a {} ${WORKDIR}/ersap/l
 RUN mkdir -p /user_data && chmod 1777 /user_data
 
 # Raise the per-process file-descriptor limit so all processes (Java, ET, etc.)
-# can open enough files. prlimit in entrypoint.sh raises the soft limit at runtime;
+# can open enough files. prlimit in the entrypoint scripts raises the soft limit at runtime;
 # limits.conf raises the hard limit for any PAM-authenticated session as a fallback.
 RUN echo "* soft nofile 65536" >> /etc/security/limits.conf && \
     echo "* hard nofile 65536" >> /etc/security/limits.conf
 
-# Copy and set up entrypoint script
-COPY entrypoint.sh /usr/local/bin/entrypoint.sh
-RUN chmod +x /usr/local/bin/entrypoint.sh
+# Copy and set up entrypoint scripts.
+#   noet_entrypoint.sh (default): AFECS pipeline, EjfatReceiverActor receives directly; no ET.
+#   et_entrypoint.sh: ET pipeline (et_start + ersap-et-receiver + ERSAP).
+#     Select it with: docker run --entrypoint /usr/local/bin/et_entrypoint.sh ...
+COPY noet_entrypoint.sh et_entrypoint.sh /usr/local/bin/
+RUN chmod +x /usr/local/bin/noet_entrypoint.sh /usr/local/bin/et_entrypoint.sh
 
-# Expose ET port
+# Expose ET port (used only by et_entrypoint.sh)
 EXPOSE 23911
 
-ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
+ENTRYPOINT ["/usr/local/bin/noet_entrypoint.sh"]
 
 #
 # Stage 'deploy-debug': Optional debug variant with network tools

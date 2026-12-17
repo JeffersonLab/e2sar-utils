@@ -42,11 +42,39 @@ All components are orchestrated inside the **`haidis-dp` container**, ensuring c
 ERSAP actors are configured via a YAML file:
 
 
-/global/cfs/cdirs/amsc016/ersap-data/config/services.yaml
+$ERSAP_USER_DATA/config/services.yaml
 
-Note that $ERSAP_USER_DATA points to /global/cfs/cdirs/amsc016/ersap-data
-There re two env variables set in the env.sh that is sourced by the entrypoint.sh, these are:
-$ERSAP_HOME and $ERSAP_USER_DATA. This are hard coded and is part of the docker image.
+On Perlmutter the host directory is `/global/cfs/cdirs/amsc016/haidis/ersap-data`,
+so the file is `/global/cfs/cdirs/amsc016/haidis/ersap-data/config/services.yaml`.
+
+### Environment inside the container
+
+`ERSAP_HOME` and `ERSAP_USER_DATA` are set by `ENV` lines in `Dockerfile.cli`
+(the entrypoint scripts do **not** source `env.sh`):
+
+| Variable | Default in image | How to change |
+|---|---|---|
+| `ERSAP_HOME` | `/work/ersap` | `-e ERSAP_HOME=...` (rarely needed) |
+| `ERSAP_USER_DATA` | `/user_data` | bind-mount a host directory there with `-v <host-dir>:/user_data`, or mount elsewhere and pass `-e ERSAP_USER_DATA=<mount-point>` |
+
+The user-data directory must contain `haidis.ersap` and `config/services.yaml`;
+the entrypoint runs `ersap-shell $ERSAP_USER_DATA/haidis.ersap`.
+
+`env.sh` is only for running on the host, outside the container: it sets
+`ERSAP_HOME=$(pwd)/ersap` and `ERSAP_USER_DATA=/global/cfs/cdirs/amsc016/haidis/ersap-data`.
+
+### Entrypoints
+
+The image has two startup scripts in `/usr/local/bin/`:
+
+- `noet_entrypoint.sh` (**default**): AFECS pipeline. `EjfatReceiverActor` receives
+  E2SAR data directly; no ET system is started. `RECV_IP` is exported so
+  `services.yaml` can reference `${RECV_IP}`.
+- `et_entrypoint.sh`: ET pipeline. Starts `et_start` and the `ersap-et-receiver`
+  bridge, then ERSAP. Select it with `--entrypoint /usr/local/bin/et_entrypoint.sh`.
+
+Both require `EJFAT_URI`. Set `RECV_IP` explicitly to the node's data-plane address;
+otherwise the third address from `hostname -I` is used.
 
 
 Below are examples of how to configure the two main actors used in this pipeline.
@@ -112,13 +140,18 @@ docker build --target deploy -t haidis-dp:latest -f Dockerfile.cli .
 ```
 
 #### Running Docker image locally at JLAB
-Note: The environment variables EJFA_URI (the reserved load balancer instance)
-must be properly set before running the application.
+Note: The environment variables EJFAT_URI (the reserved load balancer instance)
+and RECV_IP must be properly set before running the application.
 
 ```
-docker run -it --network=host --entrypoint
- /bin/bash -v $ERSAP_USER_DATA:/user_data -e EJFAT_URI=$EJFAT_URI -e RECV_IP=$RECV_IP haidis-dp:latest
+# Default (no-ET / AFECS) pipeline
+docker run --network=host --ulimit nofile=65536:65536 -v $ERSAP_USER_DATA:/user_data -e EJFAT_URI=$EJFAT_URI -e RECV_IP=$RECV_IP haidis-dp:latest
 
+# ET pipeline
+docker run --network=host --ulimit nofile=65536:65536 --entrypoint /usr/local/bin/et_entrypoint.sh -v $ERSAP_USER_DATA:/user_data -e EJFAT_URI=$EJFAT_URI -e RECV_IP=$RECV_IP haidis-dp:latest
+
+# Interactive shell
+docker run -it --network=host --entrypoint /bin/bash -v $ERSAP_USER_DATA:/user_data -e EJFAT_URI=$EJFAT_URI -e RECV_IP=$RECV_IP haidis-dp:latest
 ```
 
 #### Pushing the docker image to docker hub
@@ -132,9 +165,20 @@ docker push gurjyan/haidis-dp:latest
 ```
 podman-hpc pull docker.io/gurjyan/haidis-dp:latest
 
-podman-hpc run -it --network=host --group-add keep-groups --entrypoint /bin/bash -v /global/cfs/cdirs/amsc016/haidis/ersap-data:/user_data -e EJFAT_URI=$EJFAT_URI  haidis-dp:latest
+# Default (no-ET / AFECS) pipeline
+podman-hpc run --rm --network=host --group-add keep-groups --ulimit nofile=65536:65536 -v /global/cfs/cdirs/amsc016/haidis/ersap-data:/user_data -e EJFAT_URI=$EJFAT_URI -e RECV_IP=$RECV_IP docker.io/gurjyan/haidis-dp:latest
 
+# ET pipeline
+podman-hpc run --rm --network=host --group-add keep-groups --ulimit nofile=65536:65536 --entrypoint /usr/local/bin/et_entrypoint.sh -v /global/cfs/cdirs/amsc016/haidis/ersap-data:/user_data -e EJFAT_URI=$EJFAT_URI -e RECV_IP=$RECV_IP docker.io/gurjyan/haidis-dp:latest
+
+# Interactive shell
+podman-hpc run -it --network=host --group-add keep-groups --entrypoint /bin/bash -v /global/cfs/cdirs/amsc016/haidis/ersap-data:/user_data -e EJFAT_URI=$EJFAT_URI -e RECV_IP=$RECV_IP docker.io/gurjyan/haidis-dp:latest
 ```
+
+`--network=host` is required (E2SAR receives UDP on the node's NIC) and
+`--group-add keep-groups` keeps project group access to the CFS mount.
+`net.core.rmem_max` on the host should be at least 64 MB; users cannot change it on
+Perlmutter compute nodes.
 #### Find the project numbers
 sacctmgr -p show assoc where user=$USER format=Account,Cluster,QOS
 
