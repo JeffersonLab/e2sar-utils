@@ -27,6 +27,10 @@ meson-private/
 *.so
 !coda/Linux-x86_64/lib/
 !coda/Linux-x86_64/lib/*.so
+# C++ ERSAP + xMsg libraries are part of the Docker build context and are
+# linked by meson.build (see ERSAP dependency); keep them in git.
+!ersap/lib/libersap.so*
+!ersap/lib/libxmsg.so*
 *.dylib
 *.dll
 
