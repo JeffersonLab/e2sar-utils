@@ -4,7 +4,8 @@
 # This script:
 # 1. Validates required EJFAT_URI environment variable
 # 2. Sources ROOT and environment configuration
-# 3. Determines RECV_IP (used by EjfatReceiverActor via services.yaml)
+# 3. Determines and exports RECV_IP (read by EjfatReceiverActor from the
+#    environment when services.yaml has no recv_ip key)
 # 4. Starts ERSAP in foreground
 #
 # The ET system (et_start) and the ersap-et-receiver bridge are NOT started
@@ -118,8 +119,12 @@ fi
 sleep 2
 echo "✓ Stale process cleanup done"
 
-# Step 5: Determine RECV_IP (consumed by EjfatReceiverActor via services.yaml
-# substitution of ${RECV_IP}). No ET bridge is started here.
+# Step 5: Determine and export RECV_IP. No ET bridge is started here.
+# EjfatReceiverActor reads RECV_IP (and EJFAT_URI) from the environment when
+# recv_ip (ejfat_uri) is absent from services.yaml; a value in services.yaml
+# takes precedence. Do NOT write recv_ip: ${RECV_IP} in services.yaml: the
+# ERSAP orchestrator evaluates values as FreeMarker templates without the
+# environment, fails on the undefined variable and exits silently.
 #
 # Priority:
 # 1. Use RECV_IP if explicitly set

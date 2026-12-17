@@ -30,6 +30,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iostream>
@@ -75,6 +76,13 @@ private:
     static constexpr const char* KEY_VALIDATE_CERT  = "validate_cert";
     static constexpr const char* KEY_VERBOSE        = "verbose";
     static constexpr const char* KEY_RCV_SOCK_BUF   = "rcv_socket_buf_size";
+
+    // Environment fallbacks, used when the key is absent from the configuration.
+    // The ERSAP orchestrator cannot expand ${VAR} in services.yaml (it treats
+    // values as FreeMarker templates with no environment), so per-node values
+    // are passed to the container with -e and read here instead.
+    static constexpr const char* ENV_URI            = "EJFAT_URI";
+    static constexpr const char* ENV_RECV_IP        = "RECV_IP";
 
     // Configuration (populated by configure())
     std::string ejfat_uri_;
@@ -125,11 +133,23 @@ ersap::EngineData EjfatReceiverActor::configure(ersap::EngineData& input)
     try {
         auto cfg = ersap::stdlib::parse_json(input);
 
+        // ejfat_uri and recv_ip: configuration key first, then environment
+        // variable, then built-in default (none for the URI, 0.0.0.0 for the IP).
+        std::string uri_source = "unset";
         if (ersap::stdlib::has_key(cfg, KEY_URI)) {
             ejfat_uri_ = ersap::stdlib::get_string(cfg, KEY_URI);
+            uri_source = "config";
+        } else if (const char* env = std::getenv(ENV_URI); env != nullptr && *env != '\0') {
+            ejfat_uri_ = env;
+            uri_source = std::string("env ") + ENV_URI;
         }
+        std::string ip_source = "default";
         if (ersap::stdlib::has_key(cfg, KEY_RECV_IP)) {
             recv_ip_ = ersap::stdlib::get_string(cfg, KEY_RECV_IP);
+            ip_source = "config";
+        } else if (const char* env = std::getenv(ENV_RECV_IP); env != nullptr && *env != '\0') {
+            recv_ip_ = env;
+            ip_source = std::string("env ") + ENV_RECV_IP;
         }
         if (ersap::stdlib::has_key(cfg, KEY_RECV_PORT)) {
             recv_port_ = static_cast<std::uint16_t>(
@@ -165,7 +185,8 @@ ersap::EngineData EjfatReceiverActor::configure(ersap::EngineData& input)
 
         if (ejfat_uri_.empty()) {
             throw ersap::stdlib::JsonError(
-                "EjfatReceiverActor: required config key 'ejfat_uri' is missing");
+                "EjfatReceiverActor: 'ejfat_uri' is not in the configuration and "
+                "the EJFAT_URI environment variable is not set");
         }
         if (event_timeout_ms_ <= 0) {
             throw ersap::stdlib::JsonError(
@@ -186,8 +207,8 @@ ersap::EngineData EjfatReceiverActor::configure(ersap::EngineData& input)
 
         if (verbose_) {
             std::cout << "EjfatReceiverActor configured:"
-                      << "\n  uri              = " << ejfat_uri_
-                      << "\n  recv_ip          = " << recv_ip_
+                      << "\n  uri              = " << ejfat_uri_ << "  (" << uri_source << ")"
+                      << "\n  recv_ip          = " << recv_ip_ << "  (" << ip_source << ")"
                       << "\n  recv_port        = " << recv_port_
                       << "\n  recv_threads     = " << recv_threads_
                       << "\n  event_timeout_ms = " << event_timeout_ms_
